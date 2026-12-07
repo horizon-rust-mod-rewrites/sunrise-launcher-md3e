@@ -1,10 +1,10 @@
-//! Release channels, installed game builds, and local build imports.
+//! Release channels, installed game builds, SHA-256 verification, and local build imports.
 
 use crate::engine::EngineId;
+use crate::security::sha256_file;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,6 +37,7 @@ pub struct GameBuild {
     pub prepared: bool,
     pub extras_enabled: bool,
     pub binary_path: Option<PathBuf>,
+    pub download_url: Option<String>,
     pub sha256: Option<String>,
     pub published_at: Option<DateTime<Utc>>,
 }
@@ -58,15 +59,30 @@ impl BuildCatalog {
             .or_else(|| self.builds.iter().find(|b| &b.engine == engine))
     }
 
-    /// Registers a locally imported client binary or archive as `imported-<date>-<short_sha>`.
+    pub fn upsert_builds(&mut self, incoming: Vec<GameBuild>) {
+        for b in incoming {
+            if let Some(existing) = self.builds.iter_mut().find(|e| e.id == b.id) {
+                if existing.download_url.is_none() {
+                    existing.download_url = b.download_url;
+                }
+                if existing.sha256.is_none() {
+                    existing.sha256 = b.sha256;
+                }
+            } else {
+                self.builds.push(b);
+            }
+        }
+    }
+
+    /// Registers a locally imported client binary or archive as `imported-<date>-<short_sha>`
+    /// and computes its SHA-256 checksum.
     pub fn import_local_build(
         &mut self,
         engine: EngineId,
         source_path: &Path,
         dest_root: &Path,
     ) -> Result<GameBuild> {
-        let bytes = std::fs::read(source_path)?;
-        let digest = hex::encode_lower(&Sha256::digest(&bytes));
+        let digest = sha256_file(source_path)?;
         let short_sha = &digest[..8];
         let date = Utc::now().format("%Y%m%d");
         let version = format!("imported-{date}-{short_sha}");
@@ -87,21 +103,11 @@ impl BuildCatalog {
             prepared: false,
             extras_enabled: true,
             binary_path: Some(dest_bin),
+            download_url: None,
             sha256: Some(digest),
             published_at: Some(Utc::now()),
         };
         self.builds.push(build.clone());
         Ok(build)
-    }
-}
-
-mod hex {
-    pub fn encode_lower(bytes: &[u8]) -> String {
-        let mut s = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            use std::fmt::Write;
-            let _ = write!(&mut s, "{b:02x}");
-        }
-        s
     }
 }
