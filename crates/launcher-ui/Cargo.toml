@@ -1,0 +1,19 @@
+[package]
+name = "sunrise-launcher-ui"
+description = "Material 3 Expressive GPUI desktop launcher for Sunrise and Horizon Rust (no Microsoft login)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sunrise-launcher-md3e"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+engine-horizon.workspace = true
+engine-sunrise.workspace = true
+gpui-kit.workspace = true
+gpui-kit-material.workspace = true
+launcher-core.workspace = true
