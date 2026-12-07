@@ -104,7 +104,7 @@ pub fn search_modrinth_packs(query: &str, kind: ModKind, engine: &EngineId) -> R
         _ => return Ok(Vec::new()),
     };
 
-    let facets = format!("[["project_type:{project_type}"]]");
+    let facets = format!(r#"[["project_type:{project_type}"]]"#);
     let mut parsed = verify_safe_url("https://api.modrinth.com/v2/search")?;
     parsed
         .query_pairs_mut()
