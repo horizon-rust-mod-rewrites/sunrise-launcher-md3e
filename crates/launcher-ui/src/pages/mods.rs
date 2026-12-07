@@ -81,7 +81,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                 .items_center()
                 .justify_between()
                 .gap(rem(0.75))
-                .child(supporting_info(format!(
+                .child(supporting_info("mods-sec-info", format!(
                     "Engine '{}' • All links verified against HTTPS allowlist • SHA-256 hashsum & VirusTotal scan enabled",
                     active_engine
                 )))
@@ -131,18 +131,18 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .items_center()
                                     .justify_between()
                                     .gap(rem(0.5))
-                                    .child(section_title(format!("{} (v{})", m.name, m.version)))
+                                    .child(section_title(format!("mod-title-{}", m.id), format!("{} (v{})", m.name, m.version)))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .gap(rem(0.35))
-                                            .child(status_fact_chip(StatusKind::Tonal, m.kind.label()))
-                                            .child(status_fact_chip(StatusKind::Neutral, m.source.clone()))
-                                            .child(status_fact_chip(StatusKind::Success, sha_badge)),
+                                            .child(status_fact_chip(format!("mod-kind-{}", m.id), m.kind.label(), StatusKind::Tonal))
+                                            .child(status_fact_chip(format!("mod-src-{}", m.id), m.source.clone(), StatusKind::Neutral))
+                                            .child(status_fact_chip(format!("mod-sha-{}", m.id), sha_badge, StatusKind::Success)),
                                     ),
                             )
-                            .child(supporting_info(format!("by {} — {}", m.author, m.summary)))
+                            .child(supporting_info(format!("mod-desc-{}", m.id), format!("by {} — {}", m.author, m.summary)))
                             .child(
                                 div()
                                     .flex()

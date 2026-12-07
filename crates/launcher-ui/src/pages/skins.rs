@@ -19,6 +19,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .flex_col()
         .gap(rem(1.0))
         .child(notice_banner(
+            "skins-offline-notice",
             NoticeKind::Info,
             "Local Offline Profiles Only — Microsoft/Xbox login and online Mojang skin uploads are intentionally removed.",
         ))
@@ -28,7 +29,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_title("Local Player Profiles"))
+                .child(section_title("skins-profiles-title", "Local Player Profiles"))
                 .child(
                     MaterialButton::new("add-offline-profile-btn")
                         .variant(ButtonVariant::Filled)
@@ -68,7 +69,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .flex_col()
                     .gap(rem(0.75))
                     .p(rem(1.0))
-                    .child(section_title("Local Skin Model"))
+                    .child(section_title("skins-model-title", "Local Skin Model"))
                     .child(
                         div()
                             .flex()

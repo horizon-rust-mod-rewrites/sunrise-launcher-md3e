@@ -13,13 +13,14 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .flex()
         .flex_col()
         .gap(rem(1.0))
-        .child(section_title("Single-Player Worlds"))
+        .child(section_title("worlds-heading", "Single-Player Worlds"))
         .when(worlds.is_empty(), |el| {
             el.child(
                 MaterialCard::new("empty-worlds-card", CardVariant::Outlined).child(
                     div()
                         .p(rem(1.25))
                         .child(supporting_info(
+                            "worlds-empty-info",
                             "No worlds found in the selected instance's saves/ directory yet.",
                         )),
                 ),
@@ -42,8 +43,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .flex()
                             .flex_col()
                             .gap(rem(0.25))
-                            .child(section_title(w.display_name))
-                            .child(supporting_info(format!(
+                            .child(section_title(format!("world-title-{}", w.folder_name), w.display_name))
+                            .child(supporting_info(format!("world-meta-{}", w.folder_name), format!(
                                 "{} • {} • {} data pack(s)",
                                 w.game_mode,
                                 format_bytes(w.size_bytes),

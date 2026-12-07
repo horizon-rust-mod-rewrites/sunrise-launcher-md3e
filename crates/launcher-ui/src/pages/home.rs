@@ -61,20 +61,20 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .flex_col()
                     .gap(rem(0.75))
                     .p(rem(1.25))
-                    .child(page_heading(inst_name))
-                    .child(supporting_info(engine_desc))
+                    .child(page_heading("home-inst-heading", inst_name))
+                    .child(supporting_info("home-engine-desc", engine_desc))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .gap(rem(0.5))
-                            .child(status_fact_chip(StatusKind::Tonal, format!("Engine: {engine_id}")))
-                            .child(status_fact_chip(StatusKind::Neutral, format!("Build: {build_label}")))
-                            .child(status_fact_chip(StatusKind::Success, format!("Play time: {play_time}")))
-                            .child(status_fact_chip(StatusKind::Neutral, "Offline Mode (No Microsoft Login)")),
+                            .child(status_fact_chip("home-chip-engine", format!("Engine: {engine_id}"), StatusKind::Tonal))
+                            .child(status_fact_chip("home-chip-build", format!("Build: {build_label}"), StatusKind::Neutral))
+                            .child(status_fact_chip("home-chip-playtime", format!("Play time: {play_time}"), StatusKind::Success))
+                            .child(status_fact_chip("home-chip-offline", "Offline Mode (No Microsoft Login)", StatusKind::Neutral)),
                     )
-                    .child(supporting_info(format!("Active Local Profile: {player_label}")))
+                    .child(supporting_info("home-active-profile", format!("Active Local Profile: {player_label}")))
                     .child(
                         div()
                             .flex()
@@ -149,7 +149,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .flex_col()
                     .gap(rem(0.75))
                     .p(rem(1.0))
-                    .child(section_title("Release Channel & Engine Options"))
+                    .child(section_title("home-channel-title", "Release Channel & Engine Options"))
                     .child(
                         div()
                             .flex()

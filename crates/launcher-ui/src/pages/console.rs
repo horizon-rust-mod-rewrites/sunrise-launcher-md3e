@@ -22,7 +22,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_title("Game & Launcher Console"))
+                .child(section_title("console-heading", "Game & Launcher Console"))
                 .child(
                     div()
                         .flex()

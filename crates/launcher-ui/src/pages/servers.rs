@@ -25,7 +25,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(section_title("Dedicated Servers (Offline-First)"))
+                .child(section_title("srv-heading", "Dedicated Servers (Offline-First)"))
                 .child(
                     div()
                         .flex()
@@ -77,6 +77,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
             el.child(
                 MaterialCard::new("empty-servers-card", CardVariant::Outlined).child(
                     div().p(rem(1.25)).child(supporting_info(
+                        "srv-empty-info",
                         "No dedicated servers configured yet. Create a Sunrise or Horizon Rust server above.",
                     )),
                 ),
@@ -89,20 +90,21 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .flex_col()
                     .gap(rem(0.5))
                     .p(rem(1.0))
-                    .child(section_title(format!("{} ({})", srv.name, srv.engine)))
+                    .child(section_title(format!("srv-title-{}", srv.id), format!("{} ({})", srv.name, srv.engine)))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .gap(rem(0.5))
-                            .child(status_fact_chip(StatusKind::Neutral, srv.status.label()))
-                            .child(status_fact_chip(StatusKind::Tonal, srv.join_address()))
+                            .child(status_fact_chip(format!("srv-status-{}", srv.id), srv.status.label(), StatusKind::Neutral))
+                            .child(status_fact_chip(format!("srv-addr-{}", srv.id), srv.join_address(), StatusKind::Tonal))
                             .child(status_fact_chip(
-                                StatusKind::Success,
+                                format!("srv-perf-{}", srv.id),
                                 format!("TPS: {:.1} • RAM: {} MiB", srv.tps, srv.ram_mb),
+                                StatusKind::Success,
                             )),
                     )
-                    .child(supporting_info(format!(
+                    .child(supporting_info(format!("srv-meta-{}", srv.id), format!(
                         "MOTD: {} • Mode: {} • online-mode: {} • Tailscale Friends Sharing ready",
                         srv.settings.motd, srv.settings.game_mode, srv.settings.online_mode
                     ))),

@@ -213,11 +213,12 @@ impl Render for LauncherApp {
                             div()
                                 .px(rem(1.5))
                                 .pt(rem(0.75))
-                                .child(notice_banner(NoticeKind::Info, msg)),
+                                .child(notice_banner("status-banner", NoticeKind::Info, msg)),
                         )
                     })
                     .child(
                         div()
+                            .id("main-scroll-pane")
                             .flex_1()
                             .p(rem(1.5))
                             .overflow_y_scroll()

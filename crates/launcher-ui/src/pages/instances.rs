@@ -141,7 +141,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .flex_col()
                     .gap(rem(0.5))
                     .p(rem(1.0))
-                    .child(section_title("Selected Instance Launch Options"))
+                    .child(section_title("inst-launch-opts-title", "Selected Instance Launch Options"))
                     .child(
                         MaterialSwitch::new("opt-gamemode", "GameMode (gamemoderun)")
                             .show_label(true)

@@ -23,7 +23,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .flex_col()
                     .gap(rem(0.75))
                     .p(rem(1.0))
-                    .child(section_title("Material 3 Expressive Appearance"))
+                    .child(section_title("set-appearance-title", "Material 3 Expressive Appearance"))
                     .child(
                         div()
                             .flex()
@@ -95,7 +95,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .flex_col()
                     .gap(rem(0.75))
                     .p(rem(1.0))
-                    .child(section_title("Language"))
+                    .child(section_title("set-lang-title", "Language"))
                     .child(
                         div()
                             .flex()
@@ -122,12 +122,12 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .flex_col()
                     .gap(rem(0.75))
                     .p(rem(1.0))
-                    .child(section_title("Storage & Data Folder"))
-                    .child(supporting_info(format!(
+                    .child(section_title("set-storage-title", "Storage & Data Folder"))
+                    .child(supporting_info("set-data-root", format!(
                         "Data Root: {}",
                         app.service.data_root().display()
                     )))
-                    .child(supporting_info(format!(
+                    .child(supporting_info("set-storage-summary", format!(
                         "Total: {} (Builds: {}, Instances: {}, Servers: {}, Caches: {})",
                         format_bytes(report.total_bytes()),
                         format_bytes(report.builds_bytes),
