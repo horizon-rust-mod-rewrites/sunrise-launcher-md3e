@@ -14,6 +14,8 @@ pub const ALLOWED_HOSTS: &[&str] = &[
     "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+    "codeload.github.com",
     "raw.githubusercontent.com",
     "sunrise-org.github.io",
     "api.modrinth.com",
@@ -196,5 +198,30 @@ mod tests {
 
         let vt_url = virustotal_url_report("https://cdn.modrinth.com/data/test/pack.zip").unwrap();
         assert!(vt_url.starts_with("https://www.virustotal.com/gui/url/"));
+    }
+
+    #[test]
+    fn sha256_and_sha512_file_verification() {
+        let dir = std::env::temp_dir().join(format!("sunrise-sec-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.smod");
+        std::fs::write(&file, b"sunrise-mod-payload").unwrap();
+
+        let h256 = sha256_file(&file).unwrap();
+        let h512 = sha512_file(&file).unwrap();
+        assert_eq!(h256.len(), 64);
+        assert_eq!(h512.len(), 128);
+        assert!(verify_sha256(&file, &h256).is_ok());
+        assert!(verify_sha512(&file, &h512).is_ok());
+        assert!(verify_sha256(&file, "0000000000000000000000000000000000000000000000000000000000000000").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_virustotal_hashes_and_punycode() {
+        assert!(virustotal_file_url("not-a-hash").is_err());
+        assert!(verify_safe_url("https://xn--github-fake.com/repo").is_err());
+        assert!(verify_safe_url("https://github-releases.githubusercontent.com/asset.zip").is_ok());
     }
 }

@@ -336,3 +336,147 @@ pub fn upload_scrubbed_log_to_mclogs(scrubbed_content: &str) -> Result<String> {
     verify_safe_url(&url)?;
     Ok(url)
 }
+
+/// Standalone, thread-safe helper for background workers: fetches GitHub Releases for an engine,
+/// downloads the matching OS archive over verified HTTPS, validates its SHA-256 digest,
+/// extracts it, and returns `(version, binary_path, sha256)`.
+pub fn download_latest_engine_build(
+    repo_url: &str,
+    engine: &EngineId,
+    preferred_channel: BuildChannel,
+    data_root: &Path,
+) -> Result<(String, PathBuf, String)> {
+    verify_safe_url(repo_url)?;
+    let owner_repo = repo_url
+        .trim_start_matches("https://github.com/")
+        .trim_end_matches('/');
+    if !owner_repo.contains('/') {
+        bail!("Engine repository '{repo_url}' is an org URL without a specific repository");
+    }
+
+    let releases = fetch_github_releases(owner_repo, engine)?;
+    let candidate = releases
+        .iter()
+        .find(|b| b.channel == preferred_channel && b.download_url.is_some())
+        .or_else(|| releases.iter().find(|b| b.download_url.is_some()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No downloadable release archive found in https://github.com/{owner_repo} for this OS"
+            )
+        })?;
+
+    let url = candidate
+        .download_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Release '{}' has no download URL", candidate.version))?;
+    let safe_version: String = candidate
+        .version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let filename = url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("release-asset.zip");
+
+    let build_dir = data_root
+        .join("builds")
+        .join(engine.as_str())
+        .join(&safe_version);
+    let archive_path = build_dir.join(filename);
+
+    let sha256 = download_verified_file(url, &archive_path, candidate.sha256.as_deref(), None)?;
+    let bin_path = extract_build_archive(&archive_path, &build_dir.join("extracted"), engine)?;
+    Ok((candidate.version.clone(), bin_path, sha256))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn filters_non_game_release_tags() {
+        assert!(is_non_game_release_tag("mod-tool"));
+        assert!(is_non_game_release_tag("sdk-814d486a73"));
+        assert!(is_non_game_release_tag("launcher@1.4.1"));
+        assert!(!is_non_game_release_tag("v1.4.1"));
+        assert!(!is_non_game_release_tag("dev-2026-12-02-814d486"));
+        assert!(!is_non_game_release_tag("nightly-2026-12-07"));
+    }
+
+    #[test]
+    fn selects_correct_platform_client_asset() {
+        let assets = vec![
+            GhAsset {
+                name: "sunrise-server-linux-x86_64.tar.gz".into(),
+                browser_download_url: "https://github.com/sunrise-org/sunrise/releases/download/v1/sunrise-server-linux-x86_64.tar.gz".into(),
+                digest: None,
+            },
+            GhAsset {
+                name: "sunrise-source.tar.gz".into(),
+                browser_download_url: "https://github.com/sunrise-org/sunrise/releases/download/v1/sunrise-source.tar.gz".into(),
+                digest: None,
+            },
+            GhAsset {
+                name: "sunrise-windows-x64.zip".into(),
+                browser_download_url: "https://github.com/sunrise-org/sunrise/releases/download/v1/sunrise-windows-x64.zip".into(),
+                digest: None,
+            },
+            GhAsset {
+                name: "sunrise-linux-x86_64.tar.gz".into(),
+                browser_download_url: "https://github.com/sunrise-org/sunrise/releases/download/v1/sunrise-linux-x86_64.tar.gz".into(),
+                digest: None,
+            },
+            GhAsset {
+                name: "sunrise-macos-arm64.zip".into(),
+                browser_download_url: "https://github.com/sunrise-org/sunrise/releases/download/v1/sunrise-macos-arm64.zip".into(),
+                digest: None,
+            },
+        ];
+
+        let picked = select_platform_asset(&assets).expect("should select platform asset");
+        assert!(!picked.name.contains("server"));
+        assert!(!picked.name.contains("source"));
+        if cfg!(target_os = "windows") {
+            assert_eq!(picked.name, "sunrise-windows-x64.zip");
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(picked.name, "sunrise-macos-arm64.zip");
+        } else {
+            assert_eq!(picked.name, "sunrise-linux-x86_64.tar.gz");
+        }
+    }
+
+    #[test]
+    fn extracts_zip_archive_and_finds_client_binary() {
+        let dir = std::env::temp_dir().join(format!("sunrise-zip-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("sunrise-test.zip");
+
+        let bin_name = if cfg!(target_os = "windows") {
+            "bin/sunrise-client.exe"
+        } else {
+            "bin/sunrise-client"
+        };
+
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(bin_name, opts).unwrap();
+            zw.write_all(b"fake-binary-bytes").unwrap();
+            // Include a path-traversal entry to verify enclosed_name() safely skips it
+            zw.start_file("../../escape.txt", opts).unwrap();
+            zw.write_all(b"should-be-skipped").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let extract_dir = dir.join("extracted");
+        let found = extract_build_archive(&zip_path, &extract_dir, &EngineId::new("sunrise")).unwrap();
+        assert!(found.exists());
+        assert!(!dir.join("escape.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

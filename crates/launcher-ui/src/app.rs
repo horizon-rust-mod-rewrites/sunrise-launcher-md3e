@@ -74,6 +74,7 @@ pub struct LauncherApp {
     pub live_modrinth_results: Vec<ModEntry>,
     pub server_tab: String,
     pub selected_server_idx: usize,
+    pub is_downloading: bool,
     pub status_banner: Option<String>,
 }
 
@@ -89,6 +90,7 @@ impl LauncherApp {
             live_modrinth_results: Vec::new(),
             server_tab: "overview".into(),
             selected_server_idx: 0,
+            is_downloading: false,
             status_banner: None,
         }
     }
@@ -98,6 +100,152 @@ impl LauncherApp {
         self.service.log(LogLevel::Info, "ui", msg.clone());
         self.status_banner = Some(msg);
         cx.notify();
+    }
+
+
+    /// Runs GitHub Release download, SHA-256 verification, and archive extraction on a background
+    /// OS thread so GPUI's UI event loop never blocks or crashes on Windows/Linux/macOS.
+    pub fn start_background_download(
+        &mut self,
+        instance_id: String,
+        launch_after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_downloading {
+            self.set_status("A build download is already in progress...", cx);
+            return;
+        }
+        let Some(instance) = self
+            .service
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+        else {
+            self.set_status("No instance selected.", cx);
+            return;
+        };
+
+        // If already installed on disk and launch_after is true, launch immediately!
+        if launch_after {
+            if let Some(existing) = self.service.resolve_build_for_instance(&instance) {
+                if existing.binary_path.as_ref().is_some_and(|p| p.exists()) {
+                    match self.service.launch_instance(&instance_id, None) {
+                        Ok(()) => self.set_status("Game process started! Live output is streaming to Console.", cx),
+                        Err(err) => self.set_status(format!("{err}"), cx),
+                    }
+                    return;
+                }
+            }
+        }
+
+        let Some(adapter) = self.service.engines.get(&instance.engine) else {
+            self.set_status(format!("Engine '{}' is not registered.", instance.engine), cx);
+            return;
+        };
+        let repo_url = adapter.repository_url().to_string();
+        let engine_id = instance.engine.clone();
+        let channel = instance.channel;
+        let data_root = self.service.data_root();
+
+        self.is_downloading = true;
+        self.set_status(
+            format!("Downloading & SHA-256 verifying latest {} build in background...", engine_id),
+            cx,
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(String, std::path::PathBuf, String), String>>();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::net::download_latest_engine_build(
+                &repo_url,
+                &engine_id,
+                channel,
+                &data_root,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        let engine_done = instance.engine.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_downloading = false;
+                            match result {
+                                Ok((version, bin_path, sha256)) => {
+                                    let build_id = format!("{}:{}", engine_done.as_str(), version);
+                                    app.service.builds.upsert_builds(vec![launcher_core::builds::GameBuild {
+                                        id: build_id.clone(),
+                                        engine: engine_done.clone(),
+                                        version: version.clone(),
+                                        channel,
+                                        installed: true,
+                                        prepared: false,
+                                        extras_enabled: engine_done.as_str() == "sunrise",
+                                        binary_path: Some(bin_path.clone()),
+                                        download_url: None,
+                                        sha256: Some(sha256.clone()),
+                                        published_at: None,
+                                    }]);
+                                    if let Some(entry) = app.service.builds.builds.iter_mut().find(|b| b.id == build_id) {
+                                        entry.installed = true;
+                                        entry.binary_path = Some(bin_path.clone());
+                                        entry.sha256 = Some(sha256.clone());
+                                    }
+                                    if let Some(inst_mut) = app
+                                        .service
+                                        .instances
+                                        .instances
+                                        .iter_mut()
+                                        .find(|i| i.id == instance_id)
+                                    {
+                                        inst_mut.pinned_version = Some(version.clone());
+                                    }
+                                    let _ = app.service.save_all();
+                                    if launch_after {
+                                        match app.service.launch_instance(&instance_id, None) {
+                                            Ok(()) => app.set_status(
+                                                format!("Verified (SHA-256: {}…) & launched {}!", &sha256[..12], version),
+                                                cx,
+                                            ),
+                                            Err(err) => app.set_status(format!("Launch error: {err}"), cx),
+                                        }
+                                    } else {
+                                        app.set_status(
+                                            format!(
+                                                "Installed {} (SHA-256 verified: {}…) -> {}",
+                                                version,
+                                                &sha256[..12],
+                                                bin_path.display()
+                                            ),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                Err(err) => app.set_status(format!("Download failed: {err}"), cx),
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_downloading = false;
+                            app.set_status("Download worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn apply_current_theme(&self, window: &mut Window, cx: &mut App) {

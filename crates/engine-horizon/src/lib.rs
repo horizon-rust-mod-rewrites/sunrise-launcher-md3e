@@ -248,3 +248,22 @@ impl ModProvider for HorizonModProvider {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_offline_horizon_command_without_microsoft_flags() {
+        let engine = HorizonEngine::new();
+        let build = &engine.default_builds()[0];
+        let inst = Instance::new("Horizon Test", "Horizon", engine.id(), Path::new("/tmp/h"));
+        let profile = LocalProfile::new("Capy");
+        let cmd = engine
+            .build_client_command(&inst, build, &profile, &inst.launch_options, None)
+            .unwrap();
+        assert!(cmd.args.contains(&"--offline".to_string()));
+        assert!(cmd.args.contains(&"Capy".to_string()));
+        assert!(!cmd.args.iter().any(|a| a.contains("token")));
+    }
+}

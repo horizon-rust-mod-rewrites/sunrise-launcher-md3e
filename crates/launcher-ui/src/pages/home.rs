@@ -93,13 +93,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                                     Err(err) => this.set_status(format!("Stop failed: {err}"), cx),
                                                 }
                                             } else {
-                                                match this.service.launch_instance(&inst_id, None) {
-                                                    Ok(()) => this.set_status(
-                                                        "Game process started! Live output is streaming to Console.",
-                                                        cx,
-                                                    ),
-                                                    Err(err) => this.set_status(format!("{err}"), cx),
-                                                }
+                                                this.start_background_download(inst_id.clone(), true, cx);
                                             }
                                         }
                                     }))
@@ -112,16 +106,10 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .on_click(cx.listener({
                                         let inst_id = inst_id.clone();
                                         move |this, _, _, cx| {
-                                            match this.service.ensure_instance_build_installed(&inst_id) {
-                                                Ok(bid) => this.set_status(
-                                                    format!("Installed & SHA-256 verified build '{bid}'. Ready to Play!"),
-                                                    cx,
-                                                ),
-                                                Err(err) => this.set_status(format!("Download failed: {err}"), cx),
-                                            }
+                                            this.start_background_download(inst_id.clone(), false, cx);
                                         }
                                     }))
-                                    .child("Download Build"),
+                                    .disabled(app.is_downloading).child(if app.is_downloading { "Downloading..." } else { "Download Build" }),
                             )
                             .child(
                                 MaterialButton::new("hero-shortcut-btn")

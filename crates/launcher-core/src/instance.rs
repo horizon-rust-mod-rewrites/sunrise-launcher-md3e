@@ -282,3 +282,59 @@ fn sanitize_slug(input: &str) -> String {
         trimmed.into()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_linux_launch_tools_and_gpu_env() {
+        let opts = LaunchOptions {
+            pre_launch_command: None,
+            wrapper_command: Some("nice -n 5".into()),
+            env_vars: HashMap::new(),
+            linux_tools: LinuxLaunchTools {
+                gamemode: true,
+                mangohud: true,
+                dedicated_gpu: true,
+            },
+            sunrise_extras: true,
+        };
+        let (env, wrapper) = opts.resolved_env_and_wrapper();
+        assert_eq!(env.get("DRI_PRIME").map(String::as_str), Some("1"));
+        assert_eq!(wrapper.as_deref(), Some("gamemoderun mangohud nice -n 5"));
+    }
+
+    #[test]
+    fn export_instance_strips_logs_and_playerdata() {
+        let root = std::env::temp_dir().join(format!("sunrise-inst-test-{}", uuid::Uuid::new_v4()));
+        let inst = Instance::new("My World", "Default", EngineId::new("sunrise"), &root);
+        std::fs::create_dir_all(inst.game_dir.join("logs")).unwrap();
+        std::fs::create_dir_all(inst.game_dir.join("saves/w1/playerdata")).unwrap();
+        std::fs::write(inst.game_dir.join("options.txt"), "fov:90").unwrap();
+        std::fs::write(inst.game_dir.join("logs/latest.log"), "secret").unwrap();
+        std::fs::write(inst.game_dir.join("saves/w1/level.dat"), "world").unwrap();
+        std::fs::write(inst.game_dir.join("saves/w1/playerdata/p.dat"), "uuid").unwrap();
+
+        let store = InstanceStore {
+            selected_instance_id: Some(inst.id.clone()),
+            instances: vec![inst.clone()],
+        };
+        let out_zip = root.join("export.zip");
+        let count = store.export_instance(&inst.id, &out_zip).unwrap();
+        assert!(count >= 2);
+
+        let f = std::fs::File::open(&out_zip).unwrap();
+        let mut archive = zip::ZipArchive::new(f).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.contains(&"instance.json".to_string()));
+        assert!(names.contains(&"options.txt".to_string()));
+        assert!(names.contains(&"saves/w1/level.dat".to_string()));
+        assert!(!names.iter().any(|n| n.contains("latest.log")));
+        assert!(!names.iter().any(|n| n.contains("playerdata")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

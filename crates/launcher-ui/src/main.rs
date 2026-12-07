@@ -32,6 +32,11 @@ fn create_launcher_service() -> anyhow::Result<LauncherService> {
 
 fn main() {
     let service = create_launcher_service().expect("failed to initialize decoupled launcher core");
+    let crash_log_path = service.data_root().join("crash.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("Sunrise Launcher MD3E panic: {info}\n");
+        let _ = std::fs::write(&crash_log_path, msg);
+    }));
     let initial_scheme = theme_bridge::scheme_from_settings(&service.settings.theme);
 
     gpui_kit::application()
