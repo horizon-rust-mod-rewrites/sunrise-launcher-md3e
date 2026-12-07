@@ -9,7 +9,7 @@ use crate::security::{sha256_file, verify_safe_url, verify_sha256, verify_sha512
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const USER_AGENT: &str = "sunrise-launcher-md3e/0.1.0 (+https://github.com/horizon-rust-mod-rewrites/sunrise-launcher-md3e)";
 
@@ -28,9 +28,40 @@ struct GhAsset {
     digest: Option<String>,
 }
 
-/// Fetches releases from a GitHub repository (`owner/repo`) over verified HTTPS.
+fn is_non_game_release_tag(tag: &str) -> bool {
+    tag.starts_with("launcher@")
+        || tag.starts_with("sdk-")
+        || tag == "mod-tool"
+        || tag.starts_with("mod-tool-")
+}
+
+fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["windows-x64.zip", "windows-x86_64.zip", "win64.zip", ".zip"]
+    } else if cfg!(target_os = "macos") {
+        &["macos-arm64.zip", "darwin", ".zip"]
+    } else {
+        &["linux-x86_64.tar.gz", "linux", ".tar.gz"]
+    };
+
+    for suffix in candidates {
+        if let Some(asset) = assets.iter().find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.ends_with(suffix)
+                && !lower.contains("server")
+                && !lower.contains("launcher")
+                && !lower.contains("source")
+        }) {
+            return Some(asset);
+        }
+    }
+    None
+}
+
+/// Fetches game releases from a GitHub repository (`owner/repo`) over verified HTTPS,
+/// filtering out SDK/mod-tool/launcher tags and picking the current OS platform archive.
 pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<GameBuild>> {
-    let url = format!("https://api.github.com/repos/{owner_repo}/releases?per_page=10");
+    let url = format!("https://api.github.com/repos/{owner_repo}/releases?per_page=30");
     verify_safe_url(&url)?;
 
     let resp = ureq::get(&url)
@@ -42,23 +73,28 @@ pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<
     let mut builds = Vec::new();
 
     for rel in releases {
-        if rel.draft {
+        if rel.draft || is_non_game_release_tag(&rel.tag_name) {
             continue;
         }
-        let channel = if rel.tag_name.contains("nightly") {
+        let Some(asset) = select_platform_asset(&rel.assets) else {
+            continue;
+        };
+        if verify_safe_url(&asset.browser_download_url).is_err() {
+            continue;
+        }
+
+        let lower_tag = rel.tag_name.to_ascii_lowercase();
+        let channel = if lower_tag.contains("nightly") {
             BuildChannel::Nightly
-        } else if rel.prerelease || rel.tag_name.contains("dev") {
+        } else if rel.prerelease || lower_tag.starts_with("dev") || lower_tag.contains("-dev") {
             BuildChannel::Dev
         } else {
             BuildChannel::Stable
         };
 
-        let first_asset = rel.assets.first();
-        let download_url = first_asset
-            .map(|a| a.browser_download_url.clone())
-            .filter(|u| verify_safe_url(u).is_ok());
-        let sha256 = first_asset
-            .and_then(|a| a.digest.as_deref())
+        let sha256 = asset
+            .digest
+            .as_deref()
             .and_then(|d| d.strip_prefix("sha256:"))
             .map(str::to_string);
 
@@ -71,13 +107,100 @@ pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<
             prepared: false,
             extras_enabled: engine.as_str() == "sunrise",
             binary_path: None,
-            download_url,
+            download_url: Some(asset.browser_download_url.clone()),
             sha256,
             published_at: None,
         });
     }
 
     Ok(builds)
+}
+
+/// Extracts a downloaded `.zip` or `.tar.gz` release archive into `extract_dir` and locates
+/// the engine client executable (`sunrise-client[.exe]` or `horizon-client[.exe]`).
+pub fn extract_build_archive(
+    archive_path: &Path,
+    extract_dir: &Path,
+    engine: &EngineId,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(extract_dir)?;
+    let name = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if name.ends_with(".zip") {
+        let file = std::fs::File::open(archive_path)?;
+        let mut archive = zip::ZipArchive::new(file)?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let Some(rel_path) = entry.enclosed_name().map(Path::to_path_buf) else {
+                continue;
+            };
+            let out_path = extract_dir.join(rel_path);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out_file = std::fs::File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Some(mode) = entry.unix_mode() {
+                        let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode));
+                    }
+                }
+            }
+        }
+    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        let status = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(extract_dir)
+            .status()?;
+        if !status.success() {
+            bail!("Failed to extract {} with tar", archive_path.display());
+        }
+    } else {
+        // Standalone binary
+        return Ok(archive_path.to_path_buf());
+    }
+
+    find_client_binary(extract_dir, engine).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Extracted build into {} but could not locate client executable for engine '{}'",
+            extract_dir.display(),
+            engine
+        )
+    })
+}
+
+fn find_client_binary(dir: &Path, engine: &EngineId) -> Option<PathBuf> {
+    let expected_names: &[&str] = match (engine.as_str(), cfg!(target_os = "windows")) {
+        ("horizon", true) => &["horizon-client.exe", "horizon.exe"],
+        ("horizon", false) => &["horizon-client", "horizon"],
+        (_, true) => &["sunrise-client.exe", "sunrise.exe"],
+        (_, false) => &["sunrise-client", "sunrise"],
+    };
+
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_client_binary(&p, engine) {
+                return Some(found);
+            }
+        } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+            if expected_names.iter().any(|n| fname.eq_ignore_ascii_case(n)) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Deserialize)]

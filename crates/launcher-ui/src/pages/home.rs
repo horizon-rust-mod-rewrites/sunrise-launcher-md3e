@@ -48,8 +48,6 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .map(|e| format!("{} — {}", e.display_name(), e.description()))
         .unwrap_or_else(|| format!("Engine: {engine_id}"));
 
-    let engine_for_refresh = engine_id.clone();
-
     div()
         .flex()
         .flex_col()
@@ -111,16 +109,19 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 MaterialButton::new("hero-refresh-releases-btn")
                                     .variant(ButtonVariant::Tonal)
                                     .button_size(ButtonSize::Large)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        match this.service.refresh_engine_releases(&engine_for_refresh) {
-                                            Ok(n) => this.set_status(
-                                                format!("Fetched {n} GitHub release(s) over verified HTTPS."),
-                                                cx,
-                                            ),
-                                            Err(err) => this.set_status(format!("Release check: {err}"), cx),
+                                    .on_click(cx.listener({
+                                        let inst_id = inst_id.clone();
+                                        move |this, _, _, cx| {
+                                            match this.service.ensure_instance_build_installed(&inst_id) {
+                                                Ok(bid) => this.set_status(
+                                                    format!("Installed & SHA-256 verified build '{bid}'. Ready to Play!"),
+                                                    cx,
+                                                ),
+                                                Err(err) => this.set_status(format!("Download failed: {err}"), cx),
+                                            }
                                         }
                                     }))
-                                    .child("Check Releases"),
+                                    .child("Download Build"),
                             )
                             .child(
                                 MaterialButton::new("hero-shortcut-btn")

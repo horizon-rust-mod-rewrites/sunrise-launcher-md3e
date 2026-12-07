@@ -6,7 +6,7 @@ use crate::engine::{EngineId, EngineRegistry, LaunchCommand};
 use crate::instance::{Instance, InstanceStore};
 use crate::mods::{ModEntry, ModKind, ModProvider, scan_installed};
 use crate::net::{
-    download_verified_file, fetch_github_releases, search_modrinth_packs,
+    download_verified_file, extract_build_archive, fetch_github_releases, search_modrinth_packs,
     upload_scrubbed_log_to_mclogs,
 };
 use crate::process::RunningProcess;
@@ -44,9 +44,17 @@ impl LauncherService {
             InstanceStore::load(&location.root_dir.join("instances.json"), &location.root_dir)?;
         let servers = ServerStore::load(&location.root_dir.join("servers.json"))?;
 
-        let mut builds = BuildCatalog::default();
+        let builds_path = location.root_dir.join("builds.json");
+        let mut builds = if builds_path.exists() {
+            std::fs::read_to_string(&builds_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<BuildCatalog>(&s).ok())
+                .unwrap_or_default()
+        } else {
+            BuildCatalog::default()
+        };
         for adapter in engines.list() {
-            builds.builds.extend(adapter.default_builds());
+            builds.upsert_builds(adapter.default_builds());
         }
 
         let mut console = LogBuffer::new();
@@ -84,6 +92,7 @@ impl LauncherService {
         self.profiles.save(&self.location.root_dir.join("profiles.json"))?;
         self.instances.save(&self.location.root_dir.join("instances.json"))?;
         self.servers.save(&self.location.root_dir.join("servers.json"))?;
+        std::fs::write(self.location.root_dir.join("builds.json"), serde_json::to_string_pretty(&self.builds)?)?;
         Ok(())
     }
 
@@ -137,7 +146,8 @@ impl LauncherService {
         Ok(count)
     }
 
-    /// Downloads a build asset over verified HTTPS and enforces its SHA-256 hashsum.
+    /// Downloads a build archive over verified HTTPS, enforces its SHA-256 hashsum,
+    /// extracts it, and records the located client executable path.
     pub fn download_build_verified(&mut self, build_id: &str) -> Result<String> {
         let build = self
             .builds
@@ -150,26 +160,89 @@ impl LauncherService {
             .download_url
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Build '{build_id}' has no verified download URL"))?;
-        let dest = self
+        let filename = url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("release-asset.zip");
+        let build_dir = self
             .location
             .root_dir
             .join("builds")
             .join(build.engine.as_str())
-            .join(&build.version)
-            .join("release-asset");
+            .join(&build.version);
+        let archive_path = build_dir.join(filename);
 
-        let sha256 = download_verified_file(url, &dest, build.sha256.as_deref(), None)?;
+        let sha256 = download_verified_file(url, &archive_path, build.sha256.as_deref(), None)?;
+        let bin_path = extract_build_archive(&archive_path, &build_dir.join("extracted"), &build.engine)?;
         if let Some(entry) = self.builds.builds.iter_mut().find(|b| b.id == build_id) {
             entry.installed = true;
-            entry.binary_path = Some(dest);
+            entry.binary_path = Some(bin_path.clone());
             entry.sha256 = Some(sha256.clone());
         }
+        let _ = self.save_all();
         self.log(
             LogLevel::Info,
             "security",
-            format!("Downloaded and verified build '{build_id}' (SHA-256: {sha256})"),
+            format!(
+                "Downloaded, SHA-256 verified ({sha256}), and extracted build '{build_id}' -> {}",
+                bin_path.display()
+            ),
         );
         Ok(sha256)
+    }
+
+    /// Ensures the selected instance has a downloaded & extracted engine binary on disk.
+    pub fn ensure_instance_build_installed(&mut self, instance_id: &str) -> Result<String> {
+        let instance = self
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Instance not found: {instance_id}"))?;
+
+        if let Some(existing) = self.resolve_build_for_instance(&instance) {
+            if let Some(bin) = &existing.binary_path {
+                if bin.exists() {
+                    return Ok(existing.id);
+                }
+            }
+        }
+
+        // Fetch live GitHub Releases so we have the real platform asset URL + SHA-256 digest
+        let _ = self.refresh_engine_releases(&instance.engine);
+
+        // Pick a release with a real downloadable archive (preferring instance channel, falling back to any available)
+        let candidate = self
+            .builds
+            .builds
+            .iter()
+            .find(|b| {
+                b.engine == instance.engine
+                    && b.channel == instance.channel
+                    && b.download_url.as_deref().is_some_and(|u| u.ends_with(".zip") || u.ends_with(".tar.gz"))
+            })
+            .or_else(|| {
+                self.builds.builds.iter().find(|b| {
+                    b.engine == instance.engine
+                        && b.download_url.as_deref().is_some_and(|u| u.ends_with(".zip") || u.ends_with(".tar.gz"))
+                })
+            })
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No downloadable release archive found for engine '{}'. Import a local binary or check releases.",
+                    instance.engine
+                )
+            })?;
+
+        self.download_build_verified(&candidate.id)?;
+        if let Some(inst_mut) = self.instances.instances.iter_mut().find(|i| i.id == instance_id) {
+            inst_mut.pinned_version = Some(candidate.version.clone());
+        }
+        let _ = self.save_all();
+        Ok(candidate.id)
     }
 
     pub fn prepare_launch_command(
@@ -215,8 +288,10 @@ impl LauncherService {
         Ok(cmd)
     }
 
-    /// Spawns the game client process and streams its stdout/stderr into the Console buffer.
+    /// Ensures the engine binary is installed (downloading & verifying SHA-256 if needed),
+    /// then spawns the game client process and streams its stdout/stderr into the Console buffer.
     pub fn launch_instance(&mut self, instance_id: &str, world: Option<&str>) -> Result<()> {
+        let _ = self.ensure_instance_build_installed(instance_id)?;
         let cmd = self.prepare_launch_command(instance_id, world)?;
         let proc = RunningProcess::spawn(instance_id, &cmd, Arc::clone(&self.console))?;
         self.active_game = Some(proc);
