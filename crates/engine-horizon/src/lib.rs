@@ -1,0 +1,246 @@
+//! Concrete [`EngineAdapter`] and [`ModProvider`] for **Horizon Rust**.
+//!
+//! Designed to plug cleanly into the exact same [`launcher_core`] services and
+//! GPUI Material 3 Expressive UI as Sunrise, ready for Horizon Rust builds and
+//! `horizon-rust-mod-rewrites` native Rust mods.
+
+use anyhow::Result;
+use launcher_core::builds::{BuildChannel, GameBuild};
+use launcher_core::engine::{EngineAdapter, EngineCapabilities, EngineId, LaunchCommand, PreparePlan};
+use launcher_core::instance::{Instance, LaunchOptions};
+use launcher_core::mods::{ModEntry, ModKind, ModProvider};
+use launcher_core::profile::LocalProfile;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub const HORIZON_ENGINE_ID: &str = "horizon";
+
+pub struct HorizonEngine;
+
+impl HorizonEngine {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for HorizonEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineAdapter for HorizonEngine {
+    fn id(&self) -> EngineId {
+        EngineId::new(HORIZON_ENGINE_ID)
+    }
+
+    fn display_name(&self) -> &str {
+        "Horizon Rust"
+    }
+
+    fn description(&self) -> &str {
+        "Upstream Horizon Minecraft engine in Rust with native Rust mod rewrites and offline-first launch."
+    }
+
+    fn repository_url(&self) -> &str {
+        "https://github.com/horizon-rust-mod-rewrites"
+    }
+
+    fn default_data_subdir(&self) -> &str {
+        "horizon"
+    }
+
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            supports_native_rust_mods: true,
+            supports_content_mods: true,
+            supports_resource_packs: true,
+            supports_shader_packs: true,
+            supports_data_packs: true,
+            supports_dedicated_server: true,
+            supports_extras_toggle: false,
+            mod_file_extension: "hmod".into(),
+        }
+    }
+
+    fn available_channels(&self) -> Vec<BuildChannel> {
+        vec![BuildChannel::Stable, BuildChannel::Nightly, BuildChannel::Dev]
+    }
+
+    fn default_builds(&self) -> Vec<GameBuild> {
+        vec![
+            GameBuild {
+                id: "horizon:0.1.0-dev".into(),
+                engine: self.id(),
+                version: "0.1.0-dev".into(),
+                channel: BuildChannel::Dev,
+                installed: false,
+                prepared: false,
+                extras_enabled: false,
+                binary_path: None,
+                sha256: None,
+                published_at: None,
+            },
+            GameBuild {
+                id: "horizon:nightly".into(),
+                engine: self.id(),
+                version: "nightly".into(),
+                channel: BuildChannel::Nightly,
+                installed: false,
+                prepared: false,
+                extras_enabled: false,
+                binary_path: None,
+                sha256: None,
+                published_at: None,
+            },
+        ]
+    }
+
+    fn plan_prepare(
+        &self,
+        build: &GameBuild,
+        minecraft_dir: Option<&Path>,
+        data_root: &Path,
+    ) -> PreparePlan {
+        let target_assets_dir = data_root.join("prepared").join("horizon").join(&build.version);
+        PreparePlan {
+            engine: self.id(),
+            build_version: build.version.clone(),
+            source_minecraft_dir: minecraft_dir.map(Path::to_path_buf),
+            target_assets_dir,
+            steps: vec![
+                format!("Verify Horizon Rust build {}", build.version),
+                "Prepare vanilla assets & sounds into Horizon asset cache (offline)".into(),
+            ],
+        }
+    }
+
+    fn build_client_command(
+        &self,
+        instance: &Instance,
+        build: &GameBuild,
+        profile: &LocalProfile,
+        options: &LaunchOptions,
+        world_to_join: Option<&str>,
+    ) -> Result<LaunchCommand> {
+        let program = build
+            .binary_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("horizon-client"));
+
+        let mut args = vec![
+            "--game-dir".into(),
+            instance.game_dir.to_string_lossy().to_string(),
+            "--offline".into(),
+            "--player".into(),
+            profile.username.clone(),
+            "--uuid".into(),
+            profile.offline_uuid.to_string(),
+        ];
+
+        if let Some(world) = world_to_join {
+            args.push("--world".into());
+            args.push(world.to_string());
+        }
+
+        let (env, wrapper_command) = options.resolved_env_and_wrapper();
+        Ok(LaunchCommand {
+            program,
+            args,
+            env,
+            working_dir: instance.game_dir.clone(),
+            pre_launch_command: options.pre_launch_command.clone(),
+            wrapper_command,
+        })
+    }
+
+    fn build_server_command(
+        &self,
+        server_dir: &Path,
+        build: &GameBuild,
+        port: u16,
+    ) -> Result<LaunchCommand> {
+        let program = build
+            .binary_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|dir| dir.join("horizon-server")))
+            .unwrap_or_else(|| PathBuf::from("horizon-server"));
+
+        Ok(LaunchCommand {
+            program,
+            args: vec![
+                "--dir".into(),
+                server_dir.to_string_lossy().to_string(),
+                "--port".into(),
+                port.to_string(),
+                "--offline".into(),
+            ],
+            env: HashMap::new(),
+            working_dir: server_dir.to_path_buf(),
+            pre_launch_command: None,
+            wrapper_command: None,
+        })
+    }
+}
+
+/// Mod provider for `horizon-rust-mod-rewrites` native Rust mods.
+pub struct HorizonModProvider;
+
+impl ModProvider for HorizonModProvider {
+    fn provider_id(&self) -> &str {
+        "horizon-rust-mods"
+    }
+
+    fn display_name(&self) -> &str {
+        "Horizon Rust Mod Rewrites"
+    }
+
+    fn supported_kinds(&self) -> Vec<ModKind> {
+        vec![ModKind::NativeMod, ModKind::ContentMod]
+    }
+
+    fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
+        if engine.as_str() != HORIZON_ENGINE_ID {
+            return Ok(Vec::new());
+        }
+        let q = query.trim().to_ascii_lowercase();
+        let catalog = vec![
+            ModEntry {
+                id: "horizon-sodium-rs".into(),
+                name: "Horizon Render Boost (Rust)".into(),
+                summary: "Chunk meshing and renderer optimization rewrite for Horizon Rust.".into(),
+                version: "0.1.0".into(),
+                author: "horizon-rust-mod-rewrites".into(),
+                kind: ModKind::NativeMod,
+                source: "Horizon Rust Rewrites".into(),
+                compatible_engines: vec![EngineId::new(HORIZON_ENGINE_ID)],
+                enabled: false,
+                installed_path: None,
+                update_available: None,
+            },
+            ModEntry {
+                id: "horizon-minimap-rs".into(),
+                name: "Horizon Minimap (Rust)".into(),
+                summary: "Native Rust minimap and waypoint mod rewritten for Horizon.".into(),
+                version: "0.1.0".into(),
+                author: "horizon-rust-mod-rewrites".into(),
+                kind: ModKind::NativeMod,
+                source: "Horizon Rust Rewrites".into(),
+                compatible_engines: vec![EngineId::new(HORIZON_ENGINE_ID)],
+                enabled: false,
+                installed_path: None,
+                update_available: None,
+            },
+        ];
+
+        Ok(catalog
+            .into_iter()
+            .filter(|m| m.kind == kind)
+            .filter(|m| {
+                q.is_empty()
+                    || m.name.to_ascii_lowercase().contains(&q)
+                    || m.summary.to_ascii_lowercase().contains(&q)
+            })
+            .collect())
+    }
+}

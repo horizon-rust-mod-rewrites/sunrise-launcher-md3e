@@ -1,0 +1,11 @@
+[package]
+name = "engine-sunrise"
+description = "Decoupled Sunrise engine adapter and mod registry provider for Sunrise Launcher MD3E"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+launcher-core.workspace = true

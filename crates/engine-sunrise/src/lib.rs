@@ -1,0 +1,338 @@
+//! Concrete [`EngineAdapter`] and [`ModProvider`] for **Sunrise** (`sunrise-org/sunrise`).
+
+use anyhow::Result;
+use launcher_core::builds::{BuildChannel, GameBuild};
+use launcher_core::engine::{EngineAdapter, EngineCapabilities, EngineId, LaunchCommand, PreparePlan};
+use launcher_core::instance::{Instance, LaunchOptions};
+use launcher_core::mods::{ModEntry, ModKind, ModProvider};
+use launcher_core::profile::LocalProfile;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub const SUNRISE_ENGINE_ID: &str = "sunrise";
+
+pub struct SunriseEngine;
+
+impl SunriseEngine {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for SunriseEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineAdapter for SunriseEngine {
+    fn id(&self) -> EngineId {
+        EngineId::new(SUNRISE_ENGINE_ID)
+    }
+
+    fn display_name(&self) -> &str {
+        "Sunrise"
+    }
+
+    fn description(&self) -> &str {
+        "Minecraft: Java Edition rewritten in Rust with .smod native/content mods and Sunrise Extras."
+    }
+
+    fn repository_url(&self) -> &str {
+        "https://github.com/sunrise-org/sunrise"
+    }
+
+    fn default_data_subdir(&self) -> &str {
+        "sunrise"
+    }
+
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            supports_native_rust_mods: true,
+            supports_content_mods: true,
+            supports_resource_packs: true,
+            supports_shader_packs: true,
+            supports_data_packs: true,
+            supports_dedicated_server: true,
+            supports_extras_toggle: true,
+            mod_file_extension: "smod".into(),
+        }
+    }
+
+    fn available_channels(&self) -> Vec<BuildChannel> {
+        vec![BuildChannel::Stable, BuildChannel::Nightly, BuildChannel::Dev]
+    }
+
+    fn default_builds(&self) -> Vec<GameBuild> {
+        vec![
+            GameBuild {
+                id: "sunrise:1.4.1".into(),
+                engine: self.id(),
+                version: "1.4.1".into(),
+                channel: BuildChannel::Stable,
+                installed: true,
+                prepared: false,
+                extras_enabled: true,
+                binary_path: None,
+                sha256: None,
+                published_at: None,
+            },
+            GameBuild {
+                id: "sunrise:nightly-latest".into(),
+                engine: self.id(),
+                version: "nightly-latest".into(),
+                channel: BuildChannel::Nightly,
+                installed: false,
+                prepared: false,
+                extras_enabled: true,
+                binary_path: None,
+                sha256: None,
+                published_at: None,
+            },
+            GameBuild {
+                id: "sunrise:dev-main".into(),
+                engine: self.id(),
+                version: "dev-main".into(),
+                channel: BuildChannel::Dev,
+                installed: false,
+                prepared: false,
+                extras_enabled: true,
+                binary_path: None,
+                sha256: None,
+                published_at: None,
+            },
+        ]
+    }
+
+    fn plan_prepare(
+        &self,
+        build: &GameBuild,
+        minecraft_dir: Option<&Path>,
+        data_root: &Path,
+    ) -> PreparePlan {
+        let target_assets_dir = data_root.join("prepared").join("sunrise").join(&build.version);
+        let mut steps = vec![
+            format!("Verify checksums for Sunrise build {}", build.version),
+            "Run sunrise-prepare against local Minecraft assets & jars (offline, no Microsoft auth)".into(),
+            "Copy sound assets via sunrise-prepare sounds".into(),
+        ];
+        if minecraft_dir.is_none() {
+            steps.push("Prompt user for local Minecraft directory or cached asset bundle".into());
+        }
+        PreparePlan {
+            engine: self.id(),
+            build_version: build.version.clone(),
+            source_minecraft_dir: minecraft_dir.map(Path::to_path_buf),
+            target_assets_dir,
+            steps,
+        }
+    }
+
+    fn build_client_command(
+        &self,
+        instance: &Instance,
+        build: &GameBuild,
+        profile: &LocalProfile,
+        options: &LaunchOptions,
+        world_to_join: Option<&str>,
+    ) -> Result<LaunchCommand> {
+        let program = build
+            .binary_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("sunrise-client"));
+
+        let mut args = vec![
+            "--game-dir".into(),
+            instance.game_dir.to_string_lossy().to_string(),
+            "--offline".into(),
+            "--username".into(),
+            profile.username.clone(),
+            "--uuid".into(),
+            profile.offline_uuid.to_string(),
+        ];
+
+        if options.sunrise_extras {
+            args.push("--sunrise-extras".into());
+        }
+        if let Some(skin) = &profile.active_skin {
+            args.push("--skin".into());
+            args.push(skin.to_string_lossy().to_string());
+        }
+        if let Some(world) = world_to_join {
+            args.push("--quick-play-singleplayer".into());
+            args.push(world.to_string());
+        }
+
+        let (env, wrapper_command) = options.resolved_env_and_wrapper();
+        Ok(LaunchCommand {
+            program,
+            args,
+            env,
+            working_dir: instance.game_dir.clone(),
+            pre_launch_command: options.pre_launch_command.clone(),
+            wrapper_command,
+        })
+    }
+
+    fn build_server_command(
+        &self,
+        server_dir: &Path,
+        build: &GameBuild,
+        port: u16,
+    ) -> Result<LaunchCommand> {
+        let program = build
+            .binary_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|dir| dir.join("sunrise-server")))
+            .unwrap_or_else(|| PathBuf::from("sunrise-server"));
+
+        Ok(LaunchCommand {
+            program,
+            args: vec![
+                "start".into(),
+                "--dir".into(),
+                server_dir.to_string_lossy().to_string(),
+                "--port".into(),
+                port.to_string(),
+                "--online-mode".into(),
+                "false".into(),
+            ],
+            env: HashMap::new(),
+            working_dir: server_dir.to_path_buf(),
+            pre_launch_command: None,
+            wrapper_command: None,
+        })
+    }
+}
+
+/// Curated Sunrise Registry + Modrinth Packs provider (no Java mods).
+pub struct SunriseModProvider;
+
+impl ModProvider for SunriseModProvider {
+    fn provider_id(&self) -> &str {
+        "sunrise-registry"
+    }
+
+    fn display_name(&self) -> &str {
+        "Sunrise Registry & Packs"
+    }
+
+    fn supported_kinds(&self) -> Vec<ModKind> {
+        vec![
+            ModKind::NativeMod,
+            ModKind::ContentMod,
+            ModKind::ResourcePack,
+            ModKind::ShaderPack,
+            ModKind::DataPack,
+        ]
+    }
+
+    fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
+        let q = query.trim().to_ascii_lowercase();
+        let catalog = vec![
+            ModEntry {
+                id: "sunrise-extras-hud".into(),
+                name: "Sunrise HUD Extras".into(),
+                summary: "Lightweight native Rust HUD overlays, coordinates, and FPS telemetry.".into(),
+                version: "0.4.2".into(),
+                author: "sunrise-org".into(),
+                kind: ModKind::NativeMod,
+                source: "Sunrise Registry".into(),
+                compatible_engines: vec![EngineId::new(SUNRISE_ENGINE_ID)],
+                enabled: false,
+                installed_path: None,
+                update_available: None,
+            },
+            ModEntry {
+                id: "sunrise-copper-tools".into(),
+                name: "Copper Craftables (.smod)".into(),
+                summary: "Data-driven .smod content pack adding copper tools and decorative blocks.".into(),
+                version: "1.1.0".into(),
+                author: "sunrise-community".into(),
+                kind: ModKind::ContentMod,
+                source: "Sunrise Registry".into(),
+                compatible_engines: vec![EngineId::new(SUNRISE_ENGINE_ID)],
+                enabled: false,
+                installed_path: None,
+                update_available: None,
+            },
+            ModEntry {
+                id: "faithful-32x".into(),
+                name: "Faithful 32x".into(),
+                summary: "Classic 32x vanilla-faithful resource pack from Modrinth.".into(),
+                version: "26.3".into(),
+                author: "Faithful Team".into(),
+                kind: ModKind::ResourcePack,
+                source: "Modrinth".into(),
+                compatible_engines: vec![
+                    EngineId::new(SUNRISE_ENGINE_ID),
+                    EngineId::new("horizon"),
+                ],
+                enabled: false,
+                installed_path: None,
+                update_available: None,
+            },
+            ModEntry {
+                id: "complementary-unbound".into(),
+                name: "Complementary Shaders - Unbound".into(),
+                summary: "Iris/OptiFine-compatible shader pack tuned for Sunrise & Horizon.".into(),
+                version: "5.4".into(),
+                author: "EminGT".into(),
+                kind: ModKind::ShaderPack,
+                source: "Modrinth".into(),
+                compatible_engines: vec![
+                    EngineId::new(SUNRISE_ENGINE_ID),
+                    EngineId::new("horizon"),
+                ],
+                enabled: false,
+                installed_path: None,
+                update_available: None,
+            },
+            ModEntry {
+                id: "terralith".into(),
+                name: "Terralith".into(),
+                summary: "Overworld worldgen data pack adding 85+ biomes with vanilla blocks.".into(),
+                version: "2.5.8".into(),
+                author: "Stardust Labs".into(),
+                kind: ModKind::DataPack,
+                source: "Modrinth".into(),
+                compatible_engines: vec![
+                    EngineId::new(SUNRISE_ENGINE_ID),
+                    EngineId::new("horizon"),
+                ],
+                enabled: false,
+                installed_path: None,
+                update_available: None,
+            },
+        ];
+
+        Ok(catalog
+            .into_iter()
+            .filter(|m| m.kind == kind && m.compatible_engines.contains(engine))
+            .filter(|m| {
+                q.is_empty()
+                    || m.name.to_ascii_lowercase().contains(&q)
+                    || m.summary.to_ascii_lowercase().contains(&q)
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_offline_launch_command_without_microsoft_flags() {
+        let engine = SunriseEngine::new();
+        let build = &engine.default_builds()[0];
+        let instance = Instance::new("Test", "Default", engine.id(), Path::new("/tmp/s"));
+        let profile = LocalProfile::new("Capy");
+        let cmd = engine
+            .build_client_command(&instance, build, &profile, &instance.launch_options, None)
+            .unwrap();
+        assert!(cmd.args.contains(&"--offline".to_string()));
+        assert!(cmd.args.contains(&"Capy".to_string()));
+        assert!(!cmd.args.iter().any(|a| a.contains("token")));
+    }
+}
