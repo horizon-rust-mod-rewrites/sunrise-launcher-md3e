@@ -7,6 +7,9 @@ use engine_sunrise::{SunriseEngine, SunriseModProvider};
 use launcher_core::engine::{EngineId, EngineRegistry};
 use launcher_core::instance::Instance;
 use launcher_core::mods::ModKind;
+use launcher_core::security::{
+    open_safe_url_in_browser, sha256_file, verify_safe_url, verify_sha256, virustotal_file_url,
+};
 use launcher_core::shortcut::create_desktop_shortcut;
 use launcher_core::storage::{StorageReport, format_bytes};
 use launcher_core::worlds::{backup_world, copy_world, delete_world, list_worlds};
@@ -17,7 +20,7 @@ use std::sync::Arc;
 #[derive(Parser)]
 #[command(
     name = "sunrise-launcher-cli",
-    about = "Decoupled Sunrise & Horizon Rust Launcher CLI (offline local profiles, no Microsoft login)"
+    about = "Decoupled Sunrise & Horizon Rust Launcher CLI (offline profiles, hashsum checks, VirusTotal links)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,13 +29,35 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Print launch command / start an instance
+    /// Launch or dry-run an instance
     Play {
         #[arg(long)]
         instance: Option<String>,
         #[arg(long)]
         world: Option<String>,
+        /// Actually spawn the game binary instead of printing the command
+        #[arg(long)]
+        run: bool,
     },
+    /// Fetch live GitHub Releases for an engine over verified HTTPS
+    RefreshReleases {
+        #[arg(long, default_value = "sunrise")]
+        engine: String,
+    },
+    /// Compute or verify the SHA-256 hashsum of a mod or build file
+    VerifyHash {
+        file: PathBuf,
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Build (and optionally open) a verified VirusTotal scan link for a local mod file
+    Virustotal {
+        file: PathBuf,
+        #[arg(long)]
+        open: bool,
+    },
+    /// Check whether a URL passes the launcher's strict HTTPS host allowlist
+    VerifyUrl { url: String },
     /// Manage local offline player profiles
     Profile {
         #[command(subcommand)]
@@ -55,6 +80,8 @@ enum Commands {
         #[command(subcommand)]
         action: WorldAction,
     },
+    /// Upload a scrubbed console log to mclo.gs
+    ShareLog,
     /// Inspect or clear launcher storage
     Storage {
         #[arg(long)]
@@ -115,16 +142,55 @@ fn main() -> Result<()> {
     let mut service = build_service()?;
 
     match cli.command {
-        Commands::Play { instance, world } => {
+        Commands::Play {
+            instance,
+            world,
+            run,
+        } => {
             let target_id = instance
                 .or_else(|| service.selected_instance().map(|i| i.id.clone()))
                 .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
-            let cmd = service.prepare_launch_command(&target_id, world.as_deref())?;
-            println!("Program: {}", cmd.program.display());
-            println!("Args:    {}", cmd.args.join(" "));
-            if let Some(wrapper) = cmd.wrapper_command {
-                println!("Wrapper: {wrapper}");
+            if run {
+                service.launch_instance(&target_id, world.as_deref())?;
+                println!("Launched instance '{target_id}'.");
+            } else {
+                let cmd = service.prepare_launch_command(&target_id, world.as_deref())?;
+                println!("Program: {}", cmd.program.display());
+                println!("Args:    {}", cmd.args.join(" "));
+                if let Some(wrapper) = cmd.wrapper_command {
+                    println!("Wrapper: {wrapper}");
+                }
             }
+        }
+        Commands::RefreshReleases { engine } => {
+            let count = service.refresh_engine_releases(&EngineId::new(engine))?;
+            println!("Fetched {count} release(s) over verified HTTPS.");
+        }
+        Commands::VerifyHash { file, expected } => {
+            if let Some(exp) = expected {
+                let digest = verify_sha256(&file, &exp)?;
+                println!("OK: SHA-256 matches ({digest})");
+            } else {
+                let digest = sha256_file(&file)?;
+                println!("SHA-256: {digest}");
+            }
+        }
+        Commands::Virustotal { file, open } => {
+            let digest = sha256_file(&file)?;
+            let link = virustotal_file_url(&digest)?;
+            println!("SHA-256:    {digest}");
+            println!("VirusTotal: {link}");
+            if open {
+                open_safe_url_in_browser(&link)?;
+            }
+        }
+        Commands::VerifyUrl { url } => {
+            let safe = verify_safe_url(&url)?;
+            println!("SAFE HTTPS URL: {}", safe.as_str());
+        }
+        Commands::ShareLog => {
+            let url = service.share_scrubbed_log()?;
+            println!("Shared scrubbed log: {url}");
         }
         Commands::Profile { action } => match action {
             ProfileAction::List => {
@@ -202,7 +268,14 @@ fn main() -> Result<()> {
             ] {
                 let found = service.discover_mods(&query, kind, &engine_id);
                 for m in found {
-                    println!("[{}] {} v{} ({}) — {}", m.kind.label(), m.name, m.version, m.source, m.summary);
+                    println!(
+                        "[{}] {} v{} ({}) — {}",
+                        m.kind.label(),
+                        m.name,
+                        m.version,
+                        m.source,
+                        m.summary
+                    );
                 }
             }
         }

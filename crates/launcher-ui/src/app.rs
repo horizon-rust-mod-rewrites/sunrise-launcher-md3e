@@ -7,7 +7,7 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::{prelude::*, theme};
 use launcher_core::console::LogLevel;
 use launcher_core::engine::EngineId;
-use launcher_core::mods::ModKind;
+use launcher_core::mods::{ModEntry, ModKind};
 use launcher_core::settings::AppearanceMode;
 use launcher_core::LauncherService;
 
@@ -71,6 +71,7 @@ pub struct LauncherApp {
     pub engine_filter: Option<EngineId>,
     pub mods_tab: String,
     pub mods_kind: ModKind,
+    pub live_modrinth_results: Vec<ModEntry>,
     pub server_tab: String,
     pub selected_server_idx: usize,
     pub status_banner: Option<String>,
@@ -85,6 +86,7 @@ impl LauncherApp {
             engine_filter: None,
             mods_tab: "discover".into(),
             mods_kind: ModKind::NativeMod,
+            live_modrinth_results: Vec::new(),
             server_tab: "overview".into(),
             selected_server_idx: 0,
             status_banner: None,
@@ -93,7 +95,7 @@ impl LauncherApp {
 
     pub fn set_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         let msg = msg.into();
-        self.service.console.push(LogLevel::Info, "ui", msg.clone());
+        self.service.log(LogLevel::Info, "ui", msg.clone());
         self.status_banner = Some(msg);
         cx.notify();
     }

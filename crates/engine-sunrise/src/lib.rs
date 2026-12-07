@@ -70,10 +70,11 @@ impl EngineAdapter for SunriseEngine {
                 engine: self.id(),
                 version: "1.4.1".into(),
                 channel: BuildChannel::Stable,
-                installed: true,
+                installed: false,
                 prepared: false,
                 extras_enabled: true,
                 binary_path: None,
+                download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
                 published_at: None,
             },
@@ -86,6 +87,7 @@ impl EngineAdapter for SunriseEngine {
                 prepared: false,
                 extras_enabled: true,
                 binary_path: None,
+                download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
                 published_at: None,
             },
@@ -98,6 +100,7 @@ impl EngineAdapter for SunriseEngine {
                 prepared: false,
                 extras_enabled: true,
                 binary_path: None,
+                download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
                 published_at: None,
             },
@@ -112,7 +115,7 @@ impl EngineAdapter for SunriseEngine {
     ) -> PreparePlan {
         let target_assets_dir = data_root.join("prepared").join("sunrise").join(&build.version);
         let mut steps = vec![
-            format!("Verify checksums for Sunrise build {}", build.version),
+            format!("Verify SHA-256 checksums for Sunrise build {}", build.version),
             "Run sunrise-prepare against local Minecraft assets & jars (offline, no Microsoft auth)".into(),
             "Copy sound assets via sunrise-prepare sounds".into(),
         ];
@@ -205,7 +208,7 @@ impl EngineAdapter for SunriseEngine {
     }
 }
 
-/// Curated Sunrise Registry + Modrinth Packs provider (no Java mods).
+/// Curated Sunrise Registry + Modrinth Packs provider (verified HTTPS links only, no Java mods).
 pub struct SunriseModProvider;
 
 impl ModProvider for SunriseModProvider {
@@ -241,6 +244,9 @@ impl ModProvider for SunriseModProvider {
                 compatible_engines: vec![EngineId::new(SUNRISE_ENGINE_ID)],
                 enabled: false,
                 installed_path: None,
+                download_url: Some("https://github.com/sunrise-org/sunrise-mods".into()),
+                sha256: None,
+                sha512: None,
                 update_available: None,
             },
             ModEntry {
@@ -254,6 +260,9 @@ impl ModProvider for SunriseModProvider {
                 compatible_engines: vec![EngineId::new(SUNRISE_ENGINE_ID)],
                 enabled: false,
                 installed_path: None,
+                download_url: Some("https://github.com/sunrise-org/sunrise-mods".into()),
+                sha256: None,
+                sha512: None,
                 update_available: None,
             },
             ModEntry {
@@ -270,6 +279,9 @@ impl ModProvider for SunriseModProvider {
                 ],
                 enabled: false,
                 installed_path: None,
+                download_url: Some("https://modrinth.com/resourcepack/faithful-32x".into()),
+                sha256: None,
+                sha512: None,
                 update_available: None,
             },
             ModEntry {
@@ -286,6 +298,9 @@ impl ModProvider for SunriseModProvider {
                 ],
                 enabled: false,
                 installed_path: None,
+                download_url: Some("https://modrinth.com/shader/complementary-unbound".into()),
+                sha256: None,
+                sha512: None,
                 update_available: None,
             },
             ModEntry {
@@ -302,6 +317,9 @@ impl ModProvider for SunriseModProvider {
                 ],
                 enabled: false,
                 installed_path: None,
+                download_url: Some("https://modrinth.com/datapack/terralith".into()),
+                sha256: None,
+                sha512: None,
                 update_available: None,
             },
         ];

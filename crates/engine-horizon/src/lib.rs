@@ -1,8 +1,4 @@
 //! Concrete [`EngineAdapter`] and [`ModProvider`] for **Horizon Rust**.
-//!
-//! Designed to plug cleanly into the exact same [`launcher_core`] services and
-//! GPUI Material 3 Expressive UI as Sunrise, ready for Horizon Rust builds and
-//! `horizon-rust-mod-rewrites` native Rust mods.
 
 use anyhow::Result;
 use launcher_core::builds::{BuildChannel, GameBuild};
@@ -78,6 +74,7 @@ impl EngineAdapter for HorizonEngine {
                 prepared: false,
                 extras_enabled: false,
                 binary_path: None,
+                download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
                 sha256: None,
                 published_at: None,
             },
@@ -90,6 +87,7 @@ impl EngineAdapter for HorizonEngine {
                 prepared: false,
                 extras_enabled: false,
                 binary_path: None,
+                download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
                 sha256: None,
                 published_at: None,
             },
@@ -109,7 +107,7 @@ impl EngineAdapter for HorizonEngine {
             source_minecraft_dir: minecraft_dir.map(Path::to_path_buf),
             target_assets_dir,
             steps: vec![
-                format!("Verify Horizon Rust build {}", build.version),
+                format!("Verify SHA-256 checksums for Horizon Rust build {}", build.version),
                 "Prepare vanilla assets & sounds into Horizon asset cache (offline)".into(),
             ],
         }
@@ -216,6 +214,9 @@ impl ModProvider for HorizonModProvider {
                 compatible_engines: vec![EngineId::new(HORIZON_ENGINE_ID)],
                 enabled: false,
                 installed_path: None,
+                download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
+                sha256: None,
+                sha512: None,
                 update_available: None,
             },
             ModEntry {
@@ -229,6 +230,9 @@ impl ModProvider for HorizonModProvider {
                 compatible_engines: vec![EngineId::new(HORIZON_ENGINE_ID)],
                 enabled: false,
                 installed_path: None,
+                download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
+                sha256: None,
+                sha512: None,
                 update_available: None,
             },
         ];

@@ -1,4 +1,4 @@
-//! Mods & Packs page: Discover, Installed, Resource Packs, Shader Packs, and Data Packs.
+//! Mods & Packs page with SHA-256 hashsum verification, VirusTotal scan button, and live Modrinth pack search.
 
 use crate::app::LauncherApp;
 use gpui::{prelude::*, *};
@@ -21,27 +21,43 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         TabItem::new("datapacks", "Data Packs"),
     ];
 
-    let entries = match app.mods_tab.as_str() {
-        "installed" => app
-            .service
-            .selected_instance()
-            .map(|inst| app.service.installed_mods(inst, ModKind::NativeMod))
-            .unwrap_or_default(),
-        "resourcepacks" => app
-            .service
-            .discover_mods("", ModKind::ResourcePack, &active_engine),
-        "shaderpacks" => app
-            .service
-            .discover_mods("", ModKind::ShaderPack, &active_engine),
-        "datapacks" => app
-            .service
-            .discover_mods("", ModKind::DataPack, &active_engine),
-        _ => {
-            let mut list = app.service.discover_mods("", ModKind::NativeMod, &active_engine);
-            list.extend(app.service.discover_mods("", ModKind::ContentMod, &active_engine));
-            list
+    let is_modrinth_tab = matches!(
+        app.mods_tab.as_str(),
+        "resourcepacks" | "shaderpacks" | "datapacks"
+    );
+    let modrinth_kind = match app.mods_tab.as_str() {
+        "resourcepacks" => ModKind::ResourcePack,
+        "shaderpacks" => ModKind::ShaderPack,
+        _ => ModKind::DataPack,
+    };
+
+    let entries = if !app.live_modrinth_results.is_empty() && is_modrinth_tab {
+        app.live_modrinth_results.clone()
+    } else {
+        match app.mods_tab.as_str() {
+            "installed" => app
+                .service
+                .selected_instance()
+                .map(|inst| app.service.installed_mods(inst, ModKind::NativeMod))
+                .unwrap_or_default(),
+            "resourcepacks" => app
+                .service
+                .discover_mods("", ModKind::ResourcePack, &active_engine),
+            "shaderpacks" => app
+                .service
+                .discover_mods("", ModKind::ShaderPack, &active_engine),
+            "datapacks" => app
+                .service
+                .discover_mods("", ModKind::DataPack, &active_engine),
+            _ => {
+                let mut list = app.service.discover_mods("", ModKind::NativeMod, &active_engine);
+                list.extend(app.service.discover_mods("", ModKind::ContentMod, &active_engine));
+                list
+            }
         }
     };
+
+    let engine_for_modrinth = active_engine.clone();
 
     div()
         .flex()
@@ -54,23 +70,118 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                 .selected(app.mods_tab.clone())
                 .on_change(cx.listener(|this, val: &SharedString, _, cx| {
                     this.mods_tab = val.to_string();
+                    this.live_modrinth_results.clear();
                     cx.notify();
                 })),
         )
-        .child(supporting_info(format!(
-            "Showing compatible entries for engine '{}' via decoupled ModProvider registry (no Java mod loaders).",
-            active_engine
-        )))
         .child(
-            div().flex().flex_col().gap(rem(0.5)).children(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(rem(0.75))
+                .child(supporting_info(format!(
+                    "Engine '{}' • All links verified against HTTPS allowlist • SHA-256 hashsum & VirusTotal scan enabled",
+                    active_engine
+                )))
+                .when(is_modrinth_tab, |el| {
+                    el.child(
+                        MaterialButton::new("fetch-modrinth-live-btn")
+                            .variant(ButtonVariant::Tonal)
+                            .button_size(ButtonSize::Small)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                match this.service.search_live_modrinth("", modrinth_kind, &engine_for_modrinth) {
+                                    Ok(results) => {
+                                        let n = results.len();
+                                        this.live_modrinth_results = results;
+                                        this.set_status(
+                                            format!("Loaded {n} live pack(s) from Modrinth over verified HTTPS."),
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => this.set_status(format!("Modrinth search failed: {err}"), cx),
+                                }
+                            }))
+                            .child("Fetch Live Modrinth"),
+                    )
+                }),
+        )
+        .child(
+            div().flex().flex_col().gap(rem(0.75)).children(
                 entries.into_iter().map(|m| {
-                    let mod_name = m.name.clone();
-                    ListItem::new(format!("mod-{}", m.id), m.name)
-                        .overline(format!("{} • {}", m.kind.label(), m.source))
-                        .supporting(format!("v{} by {} — {}", m.version, m.author, m.summary))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_status(format!("Selected mod/pack '{mod_name}' for installation."), cx);
-                        }))
+                    let mod_for_hash = m.clone();
+                    let mod_for_vt = m.clone();
+                    let sha_badge = m
+                        .sha256
+                        .as_deref()
+                        .map(|h| format!("SHA-256: {}…", &h[..12.min(h.len())]))
+                        .unwrap_or_else(|| "Hash: On demand".into());
+
+                    MaterialCard::new(format!("mod-card-{}", m.id), CardVariant::Outlined).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rem(0.5))
+                            .p(rem(1.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(rem(0.5))
+                                    .child(section_title(format!("{} (v{})", m.name, m.version)))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(rem(0.35))
+                                            .child(status_fact_chip(StatusKind::Tonal, m.kind.label()))
+                                            .child(status_fact_chip(StatusKind::Neutral, m.source.clone()))
+                                            .child(status_fact_chip(StatusKind::Success, sha_badge)),
+                                    ),
+                            )
+                            .child(supporting_info(format!("by {} — {}", m.author, m.summary)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(rem(0.5))
+                                    .pt(rem(0.25))
+                                    .child(
+                                        MaterialButton::new(format!("verify-hash-{}", m.id))
+                                            .variant(ButtonVariant::Tonal)
+                                            .button_size(ButtonSize::Small)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                match this.service.verify_mod_hash(&mod_for_hash) {
+                                                    Ok(hash) => this.set_status(
+                                                        format!("Verified SHA-256 for '{}': {hash}", mod_for_hash.name),
+                                                        cx,
+                                                    ),
+                                                    Err(err) => this.set_status(format!("Hash check: {err}"), cx),
+                                                }
+                                            }))
+                                            .child("Verify Hashsum"),
+                                    )
+                                    .child(
+                                        MaterialButton::new(format!("vt-scan-{}", m.id))
+                                            .variant(ButtonVariant::Outlined)
+                                            .button_size(ButtonSize::Small)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                match this.service.open_mod_in_virustotal(&mod_for_vt) {
+                                                    Ok(url) => this.set_status(
+                                                        format!("Opened VirusTotal scan link: {url}"),
+                                                        cx,
+                                                    ),
+                                                    Err(err) => this.set_status(format!("VirusTotal error: {err}"), cx),
+                                                }
+                                            }))
+                                            .child("Scan on VirusTotal"),
+                                    ),
+                            ),
+                    )
                 }),
             ),
         )

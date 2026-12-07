@@ -1,12 +1,16 @@
-//! Live Console page with Follow toggle and privacy-scrubbed log export.
+//! Live Console page with Follow toggle and real mclo.gs privacy-scrubbed upload.
 
 use crate::app::LauncherApp;
 use gpui::{prelude::*, *};
 use gpui_kit_material::prelude::*;
 
 pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElement {
-    let lines = app.service.console.lines.clone();
-    let follow = app.service.console.follow;
+    let (lines, follow) = app
+        .service
+        .console
+        .lock()
+        .map(|buf| (buf.lines.clone(), buf.follow))
+        .unwrap_or_default();
 
     div()
         .flex()
@@ -30,30 +34,26 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 .show_label(true)
                                 .checked(follow)
                                 .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                    this.service.console.follow = *on;
+                                    if let Ok(mut buf) = this.service.console.lock() {
+                                        buf.follow = *on;
+                                    }
                                     cx.notify();
                                 })),
                         )
                         .child(
-                            MaterialButton::new("console-scrub-export")
+                            MaterialButton::new("console-share-mclogs")
                                 .variant(ButtonVariant::Tonal)
                                 .button_size(ButtonSize::Small)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let names: Vec<String> = this
-                                        .service
-                                        .profiles
-                                        .profiles
-                                        .iter()
-                                        .map(|p| p.username.clone())
-                                        .collect();
-                                    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                                    let scrubbed = this.service.console.export_scrubbed(&refs);
-                                    this.set_status(
-                                        format!("Prepared scrubbed log ({} bytes, home/user/player names removed).", scrubbed.len()),
-                                        cx,
-                                    );
+                                    match this.service.share_scrubbed_log() {
+                                        Ok(url) => this.set_status(
+                                            format!("Uploaded scrubbed log to verified link: {url}"),
+                                            cx,
+                                        ),
+                                        Err(err) => this.set_status(format!("Upload failed: {err}"), cx),
+                                    }
                                 }))
-                                .child("Prepare Scrubbed Log"),
+                                .child("Share Scrubbed Log (mclo.gs)"),
                         ),
                 ),
         )
