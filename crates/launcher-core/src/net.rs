@@ -134,7 +134,7 @@ pub fn extract_build_archive(
         let mut archive = zip::ZipArchive::new(file)?;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
-            let Some(rel_path) = entry.enclosed_name().map(Path::to_path_buf) else {
+            let Some(rel_path) = entry.enclosed_name() else {
                 continue;
             };
             let out_path = extract_dir.join(rel_path);
