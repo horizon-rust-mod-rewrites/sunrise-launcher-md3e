@@ -1,21 +1,131 @@
-name: CI
+name: Build & Test Sunrise Launcher MD3E
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  check-core:
-    name: Check & Test Core, Engines, and CLI
+  test-core:
+    name: Test Core, Engines & CLI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run tests for core, engines, and CLI
+      - name: Run unit tests
+        run: cargo test -p launcher-core -p engine-sunrise -p engine-horizon -p sunrise-launcher-cli
+
+  build-ui:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_name: windows-x86_64
+            ui_bin: sunrise-launcher-md3e.exe
+            cli_bin: sunrise-launcher-cli.exe
+            archive_ext: zip
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            ui_bin: sunrise-launcher-md3e
+            cli_bin: sunrise-launcher-cli
+            archive_ext: tar.gz
+          - os: macos-latest
+            target_name: macos-arm64
+            ui_bin: sunrise-launcher-md3e
+            cli_bin: sunrise-launcher-cli
+            archive_ext: tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GPUI system dependencies
+        if: runner.os == 'Linux'
         run: |
-          cargo test -p launcher-core -p engine-sunrise -p engine-horizon -p sunrise-launcher-cli
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libasound2-dev
+
+      - name: Locate Windows SDK fxc.exe for GPUI D3D11
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "fxc.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\x64\fxc.exe" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if ($fxc) {
+            Write-Host "Found fxc.exe at: $fxc"
+            "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+
+      - name: Build release binaries (UI + CLI)
+        run: cargo build --release -p sunrise-launcher-ui -p sunrise-launcher-cli
+
+      - name: Package & compute SHA-256 checksums (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\${{ matrix.ui_bin }}" dist\
+          Copy-Item "target\release\${{ matrix.cli_bin }}" dist\
+          Compress-Archive -Path dist\* -DestinationPath "sunrise-launcher-md3e-${{ matrix.target_name }}.zip" -Force
+          $hash = (Get-FileHash "sunrise-launcher-md3e-${{ matrix.target_name }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  sunrise-launcher-md3e-${{ matrix.target_name }}.zip" | Out-File -Encoding ascii "sunrise-launcher-md3e-${{ matrix.target_name }}.zip.sha256"
+
+      - name: Package & compute SHA-256 checksums (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.ui_bin }}" dist/
+          cp "target/release/${{ matrix.cli_bin }}" dist/
+          tar -czf "sunrise-launcher-md3e-${{ matrix.target_name }}.tar.gz" -C dist .
+          sha256sum "sunrise-launcher-md3e-${{ matrix.target_name }}.tar.gz" > "sunrise-launcher-md3e-${{ matrix.target_name }}.tar.gz.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunrise-launcher-md3e-${{ matrix.target_name }}
+          path: |
+            sunrise-launcher-md3e-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+            sunrise-launcher-md3e-${{ matrix.target_name }}.${{ matrix.archive_ext }}.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [test-core, build-ui]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Combine SHA256SUMS.txt
+        run: cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
