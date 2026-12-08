@@ -259,13 +259,33 @@ pub fn filename_from_url(raw_url: &str) -> String {
     "release-asset.zip".into()
 }
 
-/// Fetches game releases from a GitHub repository (`owner/repo`) over verified HTTPS,
-/// filtering out SDK/mod-tool/launcher tags and picking the current OS platform archive.
-pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<GameBuild>> {
-    let url = format!("https://api.github.com/repos/{owner_repo}/releases?per_page=100");
-    let resp = safe_get(&url, Some("application/vnd.github+json"), 30)?;
+fn lookup_sha256_in_sums(sums_url: &str, asset_name: &str) -> Option<String> {
+    let bytes = fetch_safe_bytes(sums_url, 15).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let clean_name = name.trim_start_matches("./");
+        if clean_name == asset_name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
 
-    let releases: Vec<GhRelease> = resp.into_json()?;
+fn parse_gh_releases(
+    releases: Vec<GhRelease>,
+    engine: &EngineId,
+    fetch_sha256sums: bool,
+) -> Vec<GameBuild> {
     let mut builds = Vec::new();
 
     for rel in releases {
@@ -288,11 +308,19 @@ pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<
             BuildChannel::Stable
         };
 
-        let sha256 = asset
+        let mut sha256 = asset
             .digest
             .as_deref()
             .and_then(|d| d.strip_prefix("sha256:"))
             .map(str::to_string);
+
+        if sha256.is_none()
+            && fetch_sha256sums
+            && let Some(sums_asset) = rel.assets.iter().find(|a| a.name == "SHA256SUMS")
+            && verify_safe_url(&sums_asset.browser_download_url).is_ok()
+        {
+            sha256 = lookup_sha256_in_sums(&sums_asset.browser_download_url, &asset.name);
+        }
 
         builds.push(GameBuild {
             id: format!("{}:{}", engine.as_str(), rel.tag_name),
@@ -310,7 +338,44 @@ pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<
         });
     }
 
-    Ok(builds)
+    builds
+}
+
+/// Fetches game releases from a GitHub repository (`owner/repo`) over verified HTTPS,
+/// filtering out SDK/mod-tool/launcher tags and picking the current OS platform archive.
+pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<GameBuild>> {
+    let url = format!("https://api.github.com/repos/{owner_repo}/releases?per_page=100");
+    let resp = safe_get(&url, Some("application/vnd.github+json"), 30)?;
+    let releases: Vec<GhRelease> = resp.into_json()?;
+    Ok(parse_gh_releases(releases, engine, false))
+}
+
+/// Fetches official Horizon Rust releases from `https://dl.playhorizon.dev/releases.json`
+/// (mirroring `https://gitlab.com/horizon-rust/horizon`) with `SHA256SUMS` verification.
+pub fn fetch_horizon_releases(engine: &EngineId) -> Result<Vec<GameBuild>> {
+    let url = "https://dl.playhorizon.dev/releases.json";
+    let resp = safe_get(url, Some("application/json"), 30)?;
+    let releases: Vec<GhRelease> = resp.into_json()?;
+    Ok(parse_gh_releases(releases, engine, true))
+}
+
+/// Fetches releases for an engine from its configured repository URL (GitHub or Horizon's
+/// official GitLab / `dl.playhorizon.dev` distribution).
+pub fn fetch_engine_releases(repo_url: &str, engine: &EngineId) -> Result<Vec<GameBuild>> {
+    verify_safe_url(repo_url)?;
+    let trimmed = repo_url.trim_end_matches('/');
+    if trimmed == "https://gitlab.com/horizon-rust/horizon"
+        || trimmed.starts_with("https://dl.playhorizon.dev")
+    {
+        return fetch_horizon_releases(engine);
+    }
+    if let Some(owner_repo) = trimmed.strip_prefix("https://github.com/") {
+        if !owner_repo.contains('/') {
+            bail!("Engine repository '{repo_url}' is an org URL without a specific repository");
+        }
+        return fetch_github_releases(owner_repo, engine);
+    }
+    bail!("Unsupported engine repository URL: {repo_url}");
 }
 
 /// Validates tar archive member paths before extracting so traversal or absolute paths are refused.
@@ -796,22 +861,14 @@ pub fn download_latest_engine_build(
     preferred_channel: BuildChannel,
     data_root: &Path,
 ) -> Result<DownloadedBuild> {
-    verify_safe_url(repo_url)?;
-    let owner_repo = repo_url
-        .trim_start_matches("https://github.com/")
-        .trim_end_matches('/');
-    if !owner_repo.contains('/') {
-        bail!("Engine repository '{repo_url}' is an org URL without a specific repository");
-    }
-
-    let releases = fetch_github_releases(owner_repo, engine)?;
+    let releases = fetch_engine_releases(repo_url, engine)?;
     let candidate = releases
         .iter()
         .find(|b| b.channel == preferred_channel && b.download_url.is_some())
         .or_else(|| releases.iter().find(|b| b.download_url.is_some()))
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "No downloadable release archive found in https://github.com/{owner_repo} for this OS"
+                "No downloadable release archive found in {repo_url} for this OS"
             )
         })?;
 

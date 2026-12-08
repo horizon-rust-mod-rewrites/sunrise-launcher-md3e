@@ -28,6 +28,8 @@ pub const ALLOWED_HOSTS: &[&str] = &[
     "piston-data.mojang.com",
     "launchermeta.mojang.com",
     "libraries.minecraft.net",
+    "gitlab.com",
+    "dl.playhorizon.dev",
 ];
 
 /// Verifies that a URL uses HTTPS, has no embedded credentials, is not a raw IPv4/IPv6 address,

@@ -39,7 +39,7 @@ impl EngineAdapter for HorizonEngine {
     }
 
     fn repository_url(&self) -> &str {
-        "https://github.com/horizon-rust-mod-rewrites"
+        "https://gitlab.com/horizon-rust/horizon"
     }
 
     fn default_data_subdir(&self) -> &str {
@@ -75,7 +75,7 @@ impl EngineAdapter for HorizonEngine {
                 extras_enabled: false,
                 binary_path: None,
                 resources_dir: None,
-                download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
+                download_url: Some("https://gitlab.com/horizon-rust/horizon".into()),
                 sha256: None,
                 published_at: None,
             },
@@ -89,7 +89,7 @@ impl EngineAdapter for HorizonEngine {
                 extras_enabled: false,
                 binary_path: None,
                 resources_dir: None,
-                download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
+                download_url: Some("https://gitlab.com/horizon-rust/horizon".into()),
                 sha256: None,
                 published_at: None,
             },

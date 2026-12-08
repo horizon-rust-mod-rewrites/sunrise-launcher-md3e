@@ -6,7 +6,7 @@ use crate::engine::{EngineId, EngineRegistry, LaunchCommand};
 use crate::instance::{Instance, InstanceStore};
 use crate::mods::{ModEntry, ModKind, ModProvider, scan_installed, scan_installed_metadata};
 use crate::net::{
-    download_verified_file, extract_build_archive, fetch_github_releases, filename_from_url,
+    download_verified_file, extract_build_archive, fetch_engine_releases, filename_from_url,
     sanitize_path_segment, search_modrinth_packs, upload_scrubbed_log_to_mclogs,
 };
 use crate::process::RunningProcess;
@@ -137,19 +137,13 @@ impl LauncherService {
             .repository_url()
             .to_string();
         verify_safe_url(&repo_url)?;
-        let owner_repo = repo_url
-            .trim_start_matches("https://github.com/")
-            .trim_end_matches('/');
-        if !owner_repo.contains('/') {
-            anyhow::bail!("Engine repository '{repo_url}' is an org URL without a specific repo");
-        }
-        let fetched = fetch_github_releases(owner_repo, engine_id)?;
+        let fetched = fetch_engine_releases(&repo_url, engine_id)?;
         let count = fetched.len();
         self.builds.upsert_builds(fetched);
         self.log(
             LogLevel::Info,
             "releases",
-            format!("Fetched {count} release(s) from https://github.com/{owner_repo}"),
+            format!("Fetched {count} release(s) from {repo_url}"),
         );
         Ok(count)
     }
