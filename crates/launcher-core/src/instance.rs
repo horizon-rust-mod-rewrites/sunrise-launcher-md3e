@@ -97,6 +97,8 @@ impl Instance {
             _ => ("#E65100".to_string(), "wb_sunny".to_string()),
         };
 
+        let sunrise_extras = engine.as_str() == "sunrise";
+
         Self {
             id,
             name,
@@ -110,7 +112,7 @@ impl Instance {
             play_time_secs: 0,
             last_played: None,
             launch_options: LaunchOptions {
-                sunrise_extras: true,
+                sunrise_extras,
                 ..Default::default()
             },
         }

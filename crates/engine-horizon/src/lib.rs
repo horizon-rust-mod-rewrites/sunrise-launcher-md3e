@@ -128,22 +128,50 @@ impl EngineAdapter for HorizonEngine {
             .clone()
             .unwrap_or_else(|| PathBuf::from(exe_name("horizon-client")));
 
-        let mut args = vec![
+        let mut args = Vec::new();
+        let resolved_resources = build
+            .resources_dir
+            .as_ref()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .or_else(|| {
+                program
+                    .parent()
+                    .map(|p| p.join("resources"))
+                    .filter(|p| p.is_dir())
+            })
+            .or_else(|| {
+                program
+                    .parent()
+                    .map(|p| p.join(".local").join("horizon-client").join("26.3"))
+                    .filter(|p| p.is_dir())
+            });
+        if let Some(resources_dir) = resolved_resources {
+            args.push("--resources".into());
+            args.push(resources_dir.to_string_lossy().to_string());
+        }
+
+        let game_dir_str = instance.game_dir.to_string_lossy().to_string();
+        args.extend([
             "--game-dir".into(),
-            instance.game_dir.to_string_lossy().to_string(),
-            "--offline".into(),
-            "--player".into(),
+            game_dir_str.clone(),
+            "--home".into(),
+            game_dir_str.clone(),
+            "--name".into(),
             profile.username.clone(),
-            "--uuid".into(),
-            profile.offline_uuid.to_string(),
-        ];
+        ]);
 
         if let Some(world) = world_to_join {
-            args.push("--world".into());
+            args.push("--quickPlaySingleplayer".into());
             args.push(world.to_string());
         }
 
-        let (env, wrapper_command) = options.resolved_env_and_wrapper();
+        let (mut env, wrapper_command) = options.resolved_env_and_wrapper();
+        env.entry("HORIZON_HOME".into())
+            .or_insert(game_dir_str);
+        env.entry("HORIZON_PLAYER_NAME".into())
+            .or_insert_with(|| profile.username.clone());
+
         Ok(LaunchCommand {
             program,
             args,
@@ -158,7 +186,7 @@ impl EngineAdapter for HorizonEngine {
         &self,
         server_dir: &Path,
         build: &GameBuild,
-        port: u16,
+        _port: u16,
     ) -> Result<LaunchCommand> {
         let server_exe = exe_name("horizon-server");
         let program = build
@@ -167,16 +195,18 @@ impl EngineAdapter for HorizonEngine {
             .and_then(|p| p.parent().map(|dir| dir.join(&server_exe)))
             .unwrap_or_else(|| PathBuf::from(server_exe));
 
+        let server_dir_str = server_dir.to_string_lossy().to_string();
+        let mut env = HashMap::new();
+        env.insert("HORIZON_HOME".into(), server_dir_str.clone());
+
         Ok(LaunchCommand {
             program,
             args: vec![
                 "--dir".into(),
-                server_dir.to_string_lossy().to_string(),
-                "--port".into(),
-                port.to_string(),
-                "--offline".into(),
+                server_dir_str,
+                "run".into(),
             ],
-            env: HashMap::new(),
+            env,
             working_dir: server_dir.to_path_buf(),
             pre_launch_command: None,
             wrapper_command: None,
@@ -293,10 +323,37 @@ mod tests {
         let inst = Instance::new("Horizon Test", "Horizon", engine.id(), Path::new("/tmp/h"));
         let profile = LocalProfile::new("Capy");
         let cmd = engine
-            .build_client_command(&inst, build, &profile, &inst.launch_options, None)
+            .build_client_command(&inst, build, &profile, &inst.launch_options, Some("MyWorld"))
             .unwrap();
-        assert!(cmd.args.contains(&"--offline".to_string()));
+        assert!(cmd.args.contains(&"--game-dir".to_string()));
+        assert!(cmd.args.contains(&"--home".to_string()));
+        assert!(cmd.args.contains(&"--name".to_string()));
         assert!(cmd.args.contains(&"Capy".to_string()));
+        assert!(cmd.args.contains(&"--quickPlaySingleplayer".to_string()));
+        assert!(cmd.args.contains(&"MyWorld".to_string()));
+        assert_eq!(cmd.env.get("HORIZON_PLAYER_NAME").map(String::as_str), Some("Capy"));
+        assert!(cmd.env.contains_key("HORIZON_HOME"));
+        for forbidden in [
+            "--offline",
+            "--player",
+            "--uuid",
+            "--world",
+            "--sunrise-extras",
+            "--skin",
+        ] {
+            assert!(!cmd.args.contains(&forbidden.to_string()), "unexpected flag {forbidden}");
+        }
         assert!(!cmd.args.iter().any(|a| a.contains("token")));
+    }
+
+    #[test]
+    fn builds_valid_horizon_server_command() {
+        let engine = HorizonEngine::new();
+        let build = &engine.default_builds()[0];
+        let cmd = engine
+            .build_server_command(Path::new("/tmp/srv"), build, 25565)
+            .unwrap();
+        assert_eq!(cmd.args, vec!["--dir", "/tmp/srv", "run"]);
+        assert_eq!(cmd.env.get("HORIZON_HOME").map(String::as_str), Some("/tmp/srv"));
     }
 }

@@ -143,6 +143,7 @@ impl BuildCatalog {
         };
 
         let id = format!("{}:{}", engine.as_str(), version);
+        let extras_enabled = engine.as_str() == "sunrise";
         let build = GameBuild {
             id: id.clone(),
             engine,
@@ -150,7 +151,7 @@ impl BuildCatalog {
             channel: BuildChannel::Imported,
             installed: true,
             prepared: false,
-            extras_enabled: true,
+            extras_enabled,
             binary_path: Some(dest_bin),
             resources_dir: None,
             download_url: None,

@@ -225,10 +225,12 @@ pub fn candidate_bases(chosen: Option<&Path>, own_store: &Path) -> Vec<PathBuf> 
     if let Some(dir) = chosen {
         push_with_ancestors(dir);
     }
-    if let Ok(env_dir) = std::env::var("SUNRISE_MINECRAFT_DIR")
-        && !env_dir.trim().is_empty()
-    {
-        push_with_ancestors(Path::new(&env_dir));
+    for var in ["SUNRISE_MINECRAFT_DIR", "HORIZON_MINECRAFT_DIR"] {
+        if let Ok(env_dir) = std::env::var(var)
+            && !env_dir.trim().is_empty()
+        {
+            push_with_ancestors(Path::new(&env_dir));
+        }
     }
     for (_, path) in known_minecraft_folders() {
         roots.push(path);
@@ -385,10 +387,12 @@ pub fn detect_minecraft_installations(custom_dir: Option<&Path>) -> Vec<Detected
             clean_user_path(&custom.to_string_lossy()),
         ));
     }
-    if let Ok(env_dir) = std::env::var("SUNRISE_MINECRAFT_DIR")
-        && !env_dir.trim().is_empty()
-    {
-        candidates.push(("SUNRISE_MINECRAFT_DIR".into(), clean_user_path(&env_dir)));
+    for var in ["SUNRISE_MINECRAFT_DIR", "HORIZON_MINECRAFT_DIR"] {
+        if let Ok(env_dir) = std::env::var(var)
+            && !env_dir.trim().is_empty()
+        {
+            candidates.push((var.into(), clean_user_path(&env_dir)));
+        }
     }
     for (label, path) in known_minecraft_folders() {
         candidates.push((label.to_string(), path));
@@ -446,16 +450,37 @@ pub fn detect_java_homes() -> Vec<(String, PathBuf)> {
     homes
 }
 
-/// Locates `sunrise-prepare[.exe]` beside an installed `sunrise-client` executable.
+/// Locates `horizon-prepare[.exe]` or `sunrise-prepare[.exe]` beside an installed engine client executable.
 pub fn find_preparer_binary(client_binary: &Path) -> Option<PathBuf> {
-    let name = if cfg!(target_os = "windows") {
-        "sunrise-prepare.exe"
-    } else {
-        "sunrise-prepare"
+    let fname = client_binary
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let names: &[&str] = match (fname.starts_with("horizon"), cfg!(target_os = "windows")) {
+        (true, true) => &["horizon-prepare.exe", "sunrise-prepare.exe"],
+        (true, false) => &["horizon-prepare", "sunrise-prepare"],
+        (false, true) => &["sunrise-prepare.exe", "horizon-prepare.exe"],
+        (false, false) => &["sunrise-prepare", "horizon-prepare"],
     };
     let dir = client_binary.parent()?;
-    let candidate = dir.join(name);
-    candidate.is_file().then_some(candidate)
+    names.iter().map(|n| dir.join(n)).find(|c| c.is_file())
+}
+
+/// Locates the engine-matching `horizon-prepare[.exe]` or `sunrise-prepare[.exe]` beside `client_binary`.
+pub fn find_preparer_binary_for_engine(client_binary: &Path, engine: &EngineId) -> Option<PathBuf> {
+    let preferred = match (engine.as_str(), cfg!(target_os = "windows")) {
+        ("horizon", true) => "horizon-prepare.exe",
+        ("horizon", false) => "horizon-prepare",
+        (_, true) => "sunrise-prepare.exe",
+        (_, false) => "sunrise-prepare",
+    };
+    if let Some(dir) = client_binary.parent() {
+        let candidate = dir.join(preferred);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    find_preparer_binary(client_binary)
 }
 
 /// Returns the prepared resources directory for a given engine and build version.
@@ -466,7 +491,7 @@ pub fn prepared_resources_dir(data_root: &Path, engine: &EngineId, build_version
         .join(sanitize_path_segment(build_version))
 }
 
-/// Checks whether `prepared_dir` passes `sunrise-prepare --check` (or contains `sunrise-data.bin`).
+/// Checks whether `prepared_dir` passes `{horizon,sunrise}-prepare --check` (or contains prepared markers).
 pub fn check_prepared_resources(client_binary: Option<&Path>, prepared_dir: &Path) -> bool {
     if !prepared_dir.is_dir() {
         return false;
@@ -479,6 +504,8 @@ pub fn check_prepared_resources(client_binary: Option<&Path>, prepared_dir: &Pat
         configure_background_cmd(&mut cmd);
         let status = cmd
             .current_dir(prep_root)
+            .arg("--root")
+            .arg(prep_root)
             .arg("--check")
             .arg("--output")
             .arg(prepared_dir)
@@ -489,7 +516,14 @@ pub fn check_prepared_resources(client_binary: Option<&Path>, prepared_dir: &Pat
             return st.success();
         }
     }
-    prepared_dir.join("sunrise-data.bin").is_file()
+    [
+        "horizon-resources.json",
+        "horizon-data.bin",
+        "sunrise-resources.json",
+        "sunrise-data.bin",
+    ]
+    .iter()
+    .any(|marker| prepared_dir.join(marker).is_file())
 }
 
 #[derive(Debug, Clone)]
@@ -1303,8 +1337,8 @@ fn assemble_local_store(
     })
 }
 
-/// Runs `sunrise-prepare` against a real Minecraft installation to build prepared resources
-/// into `<data_root>/prepared/<engine>/<version>`, streaming progress to `log_buffer`.
+/// Runs `horizon-prepare` or `sunrise-prepare` against a real Minecraft installation to build prepared
+/// resources into `<data_root>/prepared/<engine>/<version>`, streaming progress to `log_buffer`.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_engine_resources(
     client_binary: &Path,
@@ -1326,9 +1360,20 @@ pub fn prepare_engine_resources(
         return Ok(output_dir);
     }
 
-    let preparer = find_preparer_binary(client_binary).ok_or_else(|| {
+    let engine_label = if engine.as_str() == "horizon" {
+        "Horizon"
+    } else {
+        "Sunrise"
+    };
+    let expected_preparer = if engine.as_str() == "horizon" {
+        "horizon-prepare"
+    } else {
+        "sunrise-prepare"
+    };
+
+    let preparer = find_preparer_binary_for_engine(client_binary, engine).ok_or_else(|| {
         anyhow::anyhow!(
-            "Could not find sunrise-prepare beside {}. Download or import a complete Sunrise release first.",
+            "Could not find {expected_preparer} beside {}. Download or import a complete {engine_label} release first.",
             client_binary.display()
         )
     })?;
@@ -1384,7 +1429,7 @@ pub fn prepare_engine_resources(
             &log_buffer,
             LogLevel::Info,
             format!(
-                "Running sunrise-prepare from '{}' -> '{}'...",
+                "Running {expected_preparer} from '{}' -> '{}'...",
                 assembled.minecraft_dir.display(),
                 output_dir.display()
             ),
@@ -1409,7 +1454,7 @@ pub fn prepare_engine_resources(
             &log_buffer,
             LogLevel::Info,
             format!(
-                "Preparing Sunrise resources from '{}' -> '{}'...",
+                "Preparing {engine_label} resources from '{}' -> '{}'...",
                 mc_source.display(),
                 output_dir.display()
             ),
@@ -1493,7 +1538,7 @@ pub fn prepare_engine_resources(
     let status = child.wait()?;
     if !status.success() {
         let detail = last_error.unwrap_or_else(|| format!("exit status {status}"));
-        bail!("sunrise-prepare failed: {detail}");
+        bail!("{expected_preparer} failed: {detail}");
     }
 
     push_log(
@@ -1789,6 +1834,66 @@ mod tests {
             assembled.assets_dir.map(|p| canonical_no_verbatim(&p)),
             Some(canonical_no_verbatim(&modrinth_meta.join("assets")))
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_horizon_and_sunrise_preparer_binaries_and_markers() {
+        let dir = std::env::temp_dir().join(format!("sunrise-prep-bin-{}", uuid::Uuid::new_v4()));
+        let h_dir = dir.join("horizon");
+        let s_dir = dir.join("sunrise");
+        std::fs::create_dir_all(&h_dir).unwrap();
+        std::fs::create_dir_all(&s_dir).unwrap();
+
+        let (h_client, h_prep, s_client, s_prep) = if cfg!(target_os = "windows") {
+            (
+                h_dir.join("horizon-client.exe"),
+                h_dir.join("horizon-prepare.exe"),
+                s_dir.join("sunrise-client.exe"),
+                s_dir.join("sunrise-prepare.exe"),
+            )
+        } else {
+            (
+                h_dir.join("horizon-client"),
+                h_dir.join("horizon-prepare"),
+                s_dir.join("sunrise-client"),
+                s_dir.join("sunrise-prepare"),
+            )
+        };
+        for p in [&h_client, &h_prep, &s_client, &s_prep] {
+            std::fs::write(p, b"bin").unwrap();
+        }
+
+        assert_eq!(find_preparer_binary(&h_client), Some(h_prep.clone()));
+        assert_eq!(
+            find_preparer_binary_for_engine(&h_client, &EngineId::new("horizon")),
+            Some(h_prep)
+        );
+        assert_eq!(find_preparer_binary(&s_client), Some(s_prep.clone()));
+        assert_eq!(
+            find_preparer_binary_for_engine(&s_client, &EngineId::new("sunrise")),
+            Some(s_prep)
+        );
+
+        let prep_empty = dir.join("prep-empty");
+        std::fs::create_dir_all(&prep_empty).unwrap();
+        assert!(!check_prepared_resources(None, &prep_empty));
+
+        let prep_h_json = dir.join("prep-h-json");
+        std::fs::create_dir_all(&prep_h_json).unwrap();
+        std::fs::write(prep_h_json.join("horizon-resources.json"), b"{}").unwrap();
+        assert!(check_prepared_resources(None, &prep_h_json));
+
+        let prep_h_bin = dir.join("prep-h-bin");
+        std::fs::create_dir_all(&prep_h_bin).unwrap();
+        std::fs::write(prep_h_bin.join("horizon-data.bin"), b"data").unwrap();
+        assert!(check_prepared_resources(None, &prep_h_bin));
+
+        let prep_s_bin = dir.join("prep-s-bin");
+        std::fs::create_dir_all(&prep_s_bin).unwrap();
+        std::fs::write(prep_s_bin.join("sunrise-data.bin"), b"data").unwrap();
+        assert!(check_prepared_resources(None, &prep_s_bin));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

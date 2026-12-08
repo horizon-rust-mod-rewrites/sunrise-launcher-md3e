@@ -272,6 +272,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.route = Route::Mods;
                             this.refresh_caches_for_route();
+                            this.ensure_registry_loaded_for_selected(cx);
+                            this.scroll_main_to_top();
                             cx.notify();
                         }))
                         .child("Browse Mods & Packs"),

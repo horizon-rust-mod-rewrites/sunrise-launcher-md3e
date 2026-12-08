@@ -263,9 +263,22 @@ impl LauncherService {
             .engines
             .get(&instance.engine)
             .ok_or_else(|| anyhow::anyhow!("Engine adapter not registered: {}", instance.engine))?;
-        let build = self
+        let mut build = self
             .resolve_build_for_instance(&instance)
             .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", instance.engine))?;
+        if build.resources_dir.as_ref().is_none_or(|d| !d.is_dir()) {
+            let default_prep = crate::mc_install::prepared_resources_dir(
+                &self.location.root_dir,
+                &instance.engine,
+                &build.version,
+            );
+            if crate::mc_install::check_prepared_resources(
+                build.binary_path.as_deref(),
+                &default_prep,
+            ) {
+                build.resources_dir = Some(default_prep);
+            }
+        }
         let profile = self
             .profiles
             .active()
