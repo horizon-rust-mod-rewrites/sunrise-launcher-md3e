@@ -74,8 +74,14 @@ pub struct LauncherApp {
     pub rail_expanded: bool,
     pub engine_filter: Option<EngineId>,
     pub mods_tab: String,
+    pub mods_page: usize,
+    pub last_mods_query: String,
     pub live_modrinth_results: Vec<ModEntry>,
-    pub live_registry_results: Vec<ModEntry>,
+    pub cached_registry_by_engine: std::collections::HashMap<String, Vec<ModEntry>>,
+    pub is_fetching_registry: bool,
+    pub mod_icon_paths: std::collections::HashMap<String, Option<std::path::PathBuf>>,
+    pub mod_icons_in_flight: std::collections::HashSet<String>,
+    pub main_scroll_handle: ScrollHandle,
     pub server_tab: String,
     pub selected_server_idx: usize,
     pub is_downloading: bool,
@@ -135,8 +141,14 @@ impl LauncherApp {
             rail_expanded: true,
             engine_filter: None,
             mods_tab: "discover".into(),
+            mods_page: 0,
+            last_mods_query: String::new(),
             live_modrinth_results: Vec::new(),
-            live_registry_results: Vec::new(),
+            cached_registry_by_engine: std::collections::HashMap::new(),
+            is_fetching_registry: false,
+            mod_icon_paths: std::collections::HashMap::new(),
+            mod_icons_in_flight: std::collections::HashSet::new(),
+            main_scroll_handle: ScrollHandle::new(),
             server_tab: "overview".into(),
             selected_server_idx: 0,
             is_downloading: false,
@@ -408,6 +420,7 @@ impl LauncherApp {
                                 Ok(results) => {
                                     let n = results.len();
                                     app.live_modrinth_results = results;
+                                    app.mods_page = 0;
                                     app.set_status(
                                         format!("Loaded {n} live pack(s) from Modrinth over verified HTTPS."),
                                         cx,
@@ -440,23 +453,29 @@ impl LauncherApp {
     pub fn start_background_sunrise_registry(
         &mut self,
         engine: EngineId,
+        force_refresh: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.is_searching_modrinth {
+        if self.is_fetching_registry {
             return;
         }
-        let engine_label = if engine.as_str() == "horizon" {
+        let engine_key = engine.as_str().to_string();
+        let engine_label = if engine_key == "horizon" {
             "Horizon"
         } else {
             "Sunrise"
         };
-        self.is_searching_modrinth = true;
+        self.is_fetching_registry = true;
         self.set_status(format!("Fetching live {engine_label} Mod Registry..."), cx);
 
         let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<ModEntry>, String>>();
         std::thread::spawn(move || {
-            let outcome = launcher_core::net::fetch_engine_mod_registry(&engine)
-                .map_err(|e| e.to_string());
+            let outcome = if force_refresh {
+                launcher_core::net::fetch_engine_mod_registry_fresh(&engine)
+            } else {
+                launcher_core::net::fetch_engine_mod_registry(&engine)
+            }
+            .map_err(|e| e.to_string());
             let _ = tx.send(outcome);
         });
 
@@ -465,11 +484,13 @@ impl LauncherApp {
                 match rx.try_recv() {
                     Ok(result) => {
                         let _ = this.update(cx, |app, cx| {
-                            app.is_searching_modrinth = false;
+                            app.is_fetching_registry = false;
                             match result {
                                 Ok(results) => {
                                     let n = results.len();
-                                    app.live_registry_results = results;
+                                    app.cached_registry_by_engine
+                                        .insert(engine_key.clone(), results);
+                                    app.mods_page = 0;
                                     app.set_status(
                                         format!("Loaded {n} mod(s) from {engine_label} Registry."),
                                         cx,
@@ -488,8 +509,9 @@ impl LauncherApp {
                             .await;
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let _ = this.update(cx, |app, _cx| {
-                            app.is_searching_modrinth = false;
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_fetching_registry = false;
+                            app.set_status("Registry fetch worker exited unexpectedly.", cx);
                         });
                         break;
                     }
@@ -497,6 +519,98 @@ impl LauncherApp {
             }
         })
         .detach();
+    }
+
+    /// Triggers a non-blocking background fetch for the selected instance's engine registry if not cached yet.
+    pub fn ensure_registry_loaded_for_selected(&mut self, cx: &mut Context<Self>) {
+        let engine = self
+            .service
+            .selected_instance()
+            .map(|i| i.engine.clone())
+            .unwrap_or_else(|| EngineId::new("sunrise"));
+        if !self.cached_registry_by_engine.contains_key(engine.as_str())
+            && !self.is_fetching_registry
+        {
+            self.start_background_sunrise_registry(engine, false, cx);
+        }
+    }
+
+    /// Fetches missing mod/pack favicons asynchronously on background OS threads without blocking render.
+    /// Does NOT call `cx.notify()` synchronously when queuing, preventing render loops.
+    pub fn request_mod_icons(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        let mut pending = Vec::new();
+        for url in urls {
+            if url.trim().is_empty()
+                || self.mod_icon_paths.contains_key(&url)
+                || self.mod_icons_in_flight.contains(&url)
+                || pending.contains(&url)
+            {
+                continue;
+            }
+            self.mod_icons_in_flight.insert(url.clone());
+            pending.push(url);
+        }
+        if pending.is_empty() {
+            return;
+        }
+
+        let data_root = self.service.data_root();
+        let (tx, rx) = std::sync::mpsc::channel::<(String, Option<std::path::PathBuf>)>();
+        std::thread::spawn(move || {
+            let worker_count = pending.len().clamp(1, 4);
+            let chunk_size = pending.len().div_ceil(worker_count);
+            std::thread::scope(|scope| {
+                for chunk in pending.chunks(chunk_size) {
+                    let tx = tx.clone();
+                    let data_root = &data_root;
+                    scope.spawn(move || {
+                        for url in chunk {
+                            let path_opt =
+                                launcher_core::net::fetch_cached_mod_icon(url, data_root).ok();
+                            let _ = tx.send((url.clone(), path_opt));
+                        }
+                    });
+                }
+            });
+            drop(tx);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    let _ = this.update(cx, |app, cx| {
+                        for (url, path_opt) in batch {
+                            app.mod_icons_in_flight.remove(&url);
+                            app.mod_icon_paths.insert(url, path_opt);
+                        }
+                        cx.notify();
+                    });
+                }
+                if disconnected {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn scroll_main_to_top(&self) {
+        self.main_scroll_handle.set_offset(point(px(0.0), px(0.0)));
     }
 
     /// Downloads and installs a mod or pack into the selected instance on a background thread.
@@ -981,6 +1095,10 @@ impl LauncherApp {
             .on_change(cx.listener(|this, val: &SharedString, _, cx| {
                 this.route = Route::from_str(val.as_ref());
                 this.refresh_caches_for_route();
+                if this.route == Route::Mods {
+                    this.ensure_registry_loaded_for_selected(cx);
+                }
+                this.scroll_main_to_top();
                 cx.notify();
             }))
     }
@@ -1032,6 +1150,14 @@ impl LauncherApp {
 
 impl Render for LauncherApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.route == Route::Mods {
+            let cur_q = self.mods_search_input.read(cx).value().to_string();
+            if cur_q != self.last_mods_query {
+                self.last_mods_query = cur_q;
+                self.mods_page = 0;
+            }
+        }
+
         let page_content: AnyElement = match self.route {
             Route::Home => pages::home::render(self, cx).into_any_element(),
             Route::Instances => pages::instances::render(self, cx).into_any_element(),
@@ -1069,6 +1195,7 @@ impl Render for LauncherApp {
                     .child(
                         div()
                             .id("main-scroll-pane")
+                            .track_scroll(&self.main_scroll_handle)
                             .flex_1()
                             .p(rem(1.5))
                             .overflow_y_scroll()

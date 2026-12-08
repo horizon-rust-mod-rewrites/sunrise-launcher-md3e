@@ -39,6 +39,7 @@ struct GhAsset {
     url: String,
     browser_download_url: String,
     digest: Option<String>,
+    updated_at: Option<String>,
 }
 
 /// Resolves an optional GitHub token from an explicit setting, `GITHUB_TOKEN` / `GH_TOKEN`,
@@ -127,41 +128,92 @@ pub fn check_launcher_update() -> Result<LauncherUpdateInfo> {
     check_launcher_update_with_token(None)
 }
 
-/// Checks GitHub Releases for the latest downloadable `sunrise-launcher-md3e` build
-/// using an optional explicit GitHub token (falling back to `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`).
+/// Checks GitHub Releases for the latest downloadable `sunrise-launcher-md3e` build.
+/// When an explicit token is supplied, uses it first and falls back to public unauthenticated
+/// access if needed. Without an explicit token, tries public unauthenticated GitHub API first
+/// (immune to stale local tokens) and falls back to `GITHUB_TOKEN`/`GH_TOKEN`/`gh auth token`.
 pub fn check_launcher_update_with_token(explicit_token: Option<&str>) -> Result<LauncherUpdateInfo> {
-    let token = resolve_github_token(explicit_token);
-    let resp = match safe_get_with_auth(
-        REPO_RELEASES_API,
-        Some("application/vnd.github+json"),
-        token.as_deref(),
-        30,
-    ) {
-        Ok(resp) => resp,
-        Err(err) => {
-            let msg = err.to_string();
-            if msg.contains("404") {
-                if token.is_none() {
-                    bail!(
-                        "GitHub returned 404 for horizon-rust-mod-rewrites/sunrise-launcher-md3e/releases. The repository is private — sign in with `gh auth login`, set GITHUB_TOKEN, or paste a GitHub token in Settings -> Launcher Updates."
-                    );
-                } else {
-                    bail!(
-                        "GitHub returned 404 for releases even with a token. Ensure your token has read access to horizon-rust-mod-rewrites/sunrise-launcher-md3e."
-                    );
+    let cleaned_explicit = explicit_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string);
+
+    let (resp, used_token): (ureq::Response, Option<String>) = if let Some(tok) = cleaned_explicit {
+        match safe_get_with_auth(
+            REPO_RELEASES_API,
+            Some("application/vnd.github+json"),
+            Some(&tok),
+            30,
+        ) {
+            Ok(resp) => (resp, Some(tok)),
+            Err(auth_err) => {
+                match safe_get_with_auth(
+                    REPO_RELEASES_API,
+                    Some("application/vnd.github+json"),
+                    None,
+                    30,
+                ) {
+                    Ok(resp) => (resp, None),
+                    Err(_) => return Err(auth_err),
                 }
             }
-            return Err(err);
+        }
+    } else {
+        match safe_get_with_auth(
+            REPO_RELEASES_API,
+            Some("application/vnd.github+json"),
+            None,
+            30,
+        ) {
+            Ok(resp) => (resp, None),
+            Err(unauth_err) => {
+                if let Some(tok) = resolve_github_token(None) {
+                    match safe_get_with_auth(
+                        REPO_RELEASES_API,
+                        Some("application/vnd.github+json"),
+                        Some(&tok),
+                        30,
+                    ) {
+                        Ok(resp) => (resp, Some(tok)),
+                        Err(auth_err) => {
+                            let msg = auth_err.to_string();
+                            if msg.contains("404") {
+                                bail!(
+                                    "GitHub returned 404 for releases even with a token. Ensure your token has read access to horizon-rust-mod-rewrites/sunrise-launcher-md3e."
+                                );
+                            }
+                            return Err(auth_err);
+                        }
+                    }
+                } else {
+                    let msg = unauth_err.to_string();
+                    if msg.contains("404") {
+                        bail!(
+                            "GitHub returned 404 for horizon-rust-mod-rewrites/sunrise-launcher-md3e/releases. The repository is private — sign in with `gh auth login`, set GITHUB_TOKEN, or paste a GitHub token in Settings -> Launcher Updates."
+                        );
+                    }
+                    return Err(unauth_err);
+                }
+            }
         }
     };
+
     let releases: Vec<GhRelease> = resp.into_json()?;
+    if releases.is_empty() {
+        bail!(
+            "No GitHub Releases have been published yet for horizon-rust-mod-rewrites/sunrise-launcher-md3e. Wait for the 'Publish GitHub Release' workflow job to finish."
+        );
+    }
+
     let targets = platform_archive_names();
-    let use_api_asset = token.is_some();
+    let use_api_asset = used_token.is_some();
+    let mut found_tags = Vec::new();
 
     for rel in releases {
         if rel.draft {
             continue;
         }
+        found_tags.push(rel.tag_name.clone());
         let Some(asset) = targets
             .iter()
             .find_map(|wanted| rel.assets.iter().find(|a| a.name == *wanted))
@@ -196,14 +248,14 @@ pub fn check_launcher_update_with_token(explicit_token: Option<&str>) -> Result<
             };
             if verify_safe_url(sums_url).is_ok() {
                 let accept = use_api_asset.then_some("application/octet-stream");
-                sha256 = lookup_sha256_in_sums(sums_url, &asset.name, accept, token.as_deref());
+                sha256 = lookup_sha256_in_sums(sums_url, &asset.name, accept, used_token.as_deref());
             }
         }
 
         return Ok(LauncherUpdateInfo {
             tag: rel.tag_name.clone(),
             name: rel.name.unwrap_or_else(|| rel.tag_name.clone()),
-            published_at: rel.published_at,
+            published_at: asset.updated_at.clone().or(rel.published_at),
             download_url: download_url.clone(),
             asset_name: asset.name.clone(),
             sha256,
@@ -212,7 +264,13 @@ pub fn check_launcher_update_with_token(explicit_token: Option<&str>) -> Result<
     }
 
     bail!(
-        "No downloadable launcher release found for this platform on GitHub yet. Wait for the GitHub Actions build to finish publishing."
+        "No release asset matching {} found in releases [{}]. Wait for your platform's build job and 'Publish GitHub Release' to finish.",
+        targets.join(" / "),
+        if found_tags.is_empty() {
+            "none".to_string()
+        } else {
+            found_tags.join(", ")
+        }
     )
 }
 

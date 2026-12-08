@@ -5,17 +5,27 @@
 use crate::builds::{BuildChannel, GameBuild};
 use crate::engine::EngineId;
 use crate::mods::{ModEntry, ModKind};
-use crate::security::{sha256_file, verify_safe_url, verify_sha256, verify_sha512};
+use crate::security::{sha256_bytes, sha256_file, verify_safe_url, verify_sha256, verify_sha512};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use url::Url;
 
 const USER_AGENT: &str = "sunrise-launcher-md3e/0.1.0 (+https://github.com/horizon-rust-mod-rewrites/sunrise-launcher-md3e)";
 const MAX_REDIRECT_HOPS: usize = 5;
+const REGISTRY_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type RegistryCacheMap = HashMap<String, (Instant, Vec<ModEntry>)>;
+static REGISTRY_CACHE: OnceLock<Mutex<RegistryCacheMap>> = OnceLock::new();
+
+fn registry_cache() -> &'static Mutex<RegistryCacheMap> {
+    REGISTRY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Clone, Debug)]
 pub struct DownloadedBuild {
@@ -566,6 +576,7 @@ struct ModrinthHit {
     description: String,
     author: String,
     latest_version: Option<String>,
+    icon_url: Option<String>,
 }
 
 /// Searches Modrinth over HTTPS strictly for resource packs, shader packs, or data packs (no Java mods).
@@ -583,7 +594,7 @@ pub fn search_modrinth_packs(query: &str, kind: ModKind, engine: &EngineId) -> R
         .query_pairs_mut()
         .append_pair("query", query)
         .append_pair("facets", &facets)
-        .append_pair("limit", "15");
+        .append_pair("limit", "48");
 
     let resp = safe_get(parsed.as_str(), None, 30)?;
     let data: ModrinthSearchResp = resp.into_json()?;
@@ -593,6 +604,9 @@ pub fn search_modrinth_packs(query: &str, kind: ModKind, engine: &EngineId) -> R
         .into_iter()
         .map(|h| {
             let page_url = format!("https://modrinth.com/{project_type}/{}", h.slug);
+            let icon_url = h
+                .icon_url
+                .filter(|u| !u.trim().is_empty() && verify_safe_url(u).is_ok());
             ModEntry {
                 id: h.project_id,
                 name: h.title,
@@ -605,6 +619,7 @@ pub fn search_modrinth_packs(query: &str, kind: ModKind, engine: &EngineId) -> R
                 enabled: false,
                 installed_path: None,
                 download_url: Some(page_url),
+                icon_url,
                 sha256: None,
                 sha512: None,
                 update_available: None,
@@ -669,8 +684,31 @@ fn parse_mod_kind(kind_str: &str) -> ModKind {
     }
 }
 
-/// Fetches the live Horizon Mod Registry from `https://dl.playhorizon.dev/mods/index.json`.
+fn get_cached_registry(key: &str, engine: &EngineId) -> Option<Vec<ModEntry>> {
+    let guard = registry_cache().lock().ok()?;
+    let (fetched_at, entries) = guard.get(key)?;
+    if fetched_at.elapsed() >= REGISTRY_CACHE_TTL {
+        return None;
+    }
+    let mut cloned = entries.clone();
+    for entry in &mut cloned {
+        entry.compatible_engines = vec![engine.clone()];
+    }
+    Some(cloned)
+}
+
+fn store_cached_registry(key: &str, entries: &[ModEntry]) {
+    if let Ok(mut guard) = registry_cache().lock() {
+        guard.insert(key.to_string(), (Instant::now(), entries.to_vec()));
+    }
+}
+
+/// Fetches the live Horizon Mod Registry from `https://dl.playhorizon.dev/mods/index.json`
+/// (cached in memory for 5 minutes).
 pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
+    if let Some(cached) = get_cached_registry("horizon", engine) {
+        return Ok(cached);
+    }
     let url = "https://dl.playhorizon.dev/mods/index.json";
     let resp = safe_get(url, None, 20)?;
     let val: serde_json::Value = resp.into_json()?;
@@ -702,6 +740,22 @@ pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
                     .map(str::to_string)
             })
             .filter(|u| verify_safe_url(u).is_ok());
+        let raw_icon = item["icon_url"]
+            .as_str()
+            .or_else(|| item["icon"].as_str())
+            .map(|s| {
+                if s.starts_with("https://") {
+                    s.to_string()
+                } else {
+                    format!("{mirror_base}/{}", s.trim_start_matches('/'))
+                }
+            })
+            .or_else(|| {
+                (!id.is_empty()).then(|| {
+                    format!("{mirror_base}/pages/icons/{}.png", sanitize_path_segment(&id))
+                })
+            });
+        let icon_url = raw_icon.filter(|u| verify_safe_url(u).is_ok());
         let author = item["authors"]
             .as_array()
             .and_then(|a| a.first())
@@ -726,19 +780,24 @@ pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             enabled: false,
             installed_path: None,
             download_url,
+            icon_url,
             sha256: item["sha256"].as_str().map(str::to_string),
             sha512: item["sha512"].as_str().map(str::to_string),
             update_available: None,
         });
     }
+    store_cached_registry("horizon", &out);
     Ok(out)
 }
 
 /// Fetches the live Sunrise Mod Registry from `https://sunrise-org.github.io/sunrise-mods/v2/index.signed`
-/// (or Horizon's registry when `engine` is `"horizon"`).
+/// (or Horizon's registry when `engine` is `"horizon"`), cached in memory for 5 minutes.
 pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
     if engine.as_str() == "horizon" {
         return fetch_horizon_mod_registry(engine);
+    }
+    if let Some(cached) = get_cached_registry("sunrise", engine) {
+        return Ok(cached);
     }
     let url = "https://sunrise-org.github.io/sunrise-mods/v2/index.signed";
     let raw_bytes = fetch_safe_bytes(url, 20)?;
@@ -785,6 +844,21 @@ pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             .or_else(|| item["url"].as_str())
             .filter(|u| verify_safe_url(u).is_ok())
             .map(str::to_string);
+        let icon_url = item["icon"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with("https://") {
+                    s.to_string()
+                } else {
+                    format!(
+                        "https://sunrise-org.github.io/sunrise-mods/v2/{}",
+                        s.trim_start_matches('/')
+                    )
+                }
+            })
+            .filter(|u| verify_safe_url(u).is_ok());
         let version = latest_release
             .and_then(|r| r["version"].as_str())
             .or_else(|| item["version"].as_str())
@@ -818,11 +892,13 @@ pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             enabled: false,
             installed_path: None,
             download_url,
+            icon_url,
             sha256,
             sha512: item["sha512"].as_str().map(str::to_string),
             update_available: None,
         });
     }
+    store_cached_registry("sunrise", &out);
     Ok(out)
 }
 
@@ -833,6 +909,103 @@ pub fn fetch_engine_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
     } else {
         fetch_sunrise_mod_registry(engine)
     }
+}
+
+/// Clears the cached registry entry for `engine` and fetches fresh live data.
+pub fn fetch_engine_mod_registry_fresh(engine: &EngineId) -> Result<Vec<ModEntry>> {
+    let key = if engine.as_str() == "horizon" {
+        "horizon"
+    } else {
+        "sunrise"
+    };
+    if let Ok(mut guard) = registry_cache().lock() {
+        guard.remove(key);
+    }
+    fetch_engine_mod_registry(engine)
+}
+
+pub(crate) fn is_valid_image_bytes(bytes: &[u8]) -> bool {
+    const MAX_ICON_BYTES: usize = 4 * 1024 * 1024;
+    if bytes.is_empty() || bytes.len() > MAX_ICON_BYTES {
+        return false;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xFF\xD8\xFF")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"\x00\x00\x01\x00")
+        || bytes.starts_with(b"BM")
+    {
+        return true;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    if let Ok(text) = std::str::from_utf8(&bytes[..bytes.len().min(512)]) {
+        let trimmed = text.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn icon_cache_extension(url: &Url) -> &'static str {
+    let lower = url.path().to_ascii_lowercase();
+    if lower.ends_with(".webp") {
+        "webp"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "jpg"
+    } else if lower.ends_with(".gif") {
+        "gif"
+    } else if lower.ends_with(".ico") {
+        "ico"
+    } else if lower.ends_with(".svg") {
+        "svg"
+    } else if lower.ends_with(".bmp") {
+        "bmp"
+    } else {
+        "png"
+    }
+}
+
+/// Fetches a verified mod/pack favicon over HTTPS and caches it under `<data_root>/cache/mod-icons/`.
+pub fn fetch_cached_mod_icon(icon_url: &str, data_root: &Path) -> Result<PathBuf> {
+    let safe = verify_safe_url(icon_url)?;
+    let key = sha256_bytes(safe.as_str().as_bytes());
+    let ext = icon_cache_extension(&safe);
+    let cache_dir = data_root.join("cache").join("mod-icons");
+    let dest = cache_dir.join(format!("{key}.{ext}"));
+
+    if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(dest);
+    }
+
+    let bytes = fetch_safe_bytes(safe.as_str(), 15)?;
+    if !is_valid_image_bytes(&bytes) {
+        bail!("Downloaded content from {} is not a valid image", safe);
+    }
+
+    std::fs::create_dir_all(&cache_dir)?;
+    let pid = std::process::id();
+    let part = cache_dir.join(format!(".{key}.{ext}.part-{pid}"));
+    std::fs::write(&part, &bytes)?;
+    if std::fs::rename(&part, &dest).is_err() {
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            let _ = std::fs::remove_file(&part);
+            return Ok(dest);
+        }
+        let _ = std::fs::remove_file(&dest);
+        if let Err(err) = std::fs::rename(&part, &dest) {
+            let _ = std::fs::remove_file(&part);
+            if dest.is_file() {
+                return Ok(dest);
+            }
+            return Err(err.into());
+        }
+    }
+    Ok(dest)
 }
 
 /// Downloads and installs a [`ModEntry`] into `<instance_game_dir>/<kind_folder>/`,
@@ -1150,5 +1323,21 @@ mod tests {
         assert!(!dir.join("escape.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_image_magic_bytes_and_extensions() {
+        assert!(is_valid_image_bytes(b"\x89PNG\r\n\x1a\nfake-png-body"));
+        assert!(is_valid_image_bytes(b"RIFF\x00\x00\x00\x00WEBPvp8 "));
+        assert!(is_valid_image_bytes(b"\xFF\xD8\xFF\xE0jpeg"));
+        assert!(is_valid_image_bytes(b"  <svg viewBox='0 0 16 16'></svg>"));
+        assert!(is_valid_image_bytes(b"<?xml version='1.0'?><svg></svg>"));
+        assert!(!is_valid_image_bytes(b"<!DOCTYPE html><html>404</html>"));
+        assert!(!is_valid_image_bytes(b""));
+
+        let webp_url = Url::parse("https://cdn.modrinth.com/data/test/icon_96.webp").unwrap();
+        assert_eq!(icon_cache_extension(&webp_url), "webp");
+        let png_url = Url::parse("https://dl.playhorizon.dev/mods/pages/icons/skins_3d.png").unwrap();
+        assert_eq!(icon_cache_extension(&png_url), "png");
     }
 }

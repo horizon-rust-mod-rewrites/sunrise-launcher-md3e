@@ -513,6 +513,28 @@ impl LauncherService {
         Ok(url)
     }
 
+    /// Returns strictly offline curated entries without performing any network requests.
+    pub fn curated_mods(&self, query: &str, kind: ModKind, engine: &EngineId) -> Vec<ModEntry> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut results = Vec::new();
+        for provider in &self.mod_providers {
+            if provider.supported_kinds().contains(&kind) {
+                for entry in provider.curated_catalog() {
+                    if entry.kind == kind
+                        && entry.compatible_engines.contains(engine)
+                        && (q.is_empty()
+                            || entry.name.to_ascii_lowercase().contains(&q)
+                            || entry.summary.to_ascii_lowercase().contains(&q)
+                            || entry.id.to_ascii_lowercase().contains(&q))
+                    {
+                        results.push(entry);
+                    }
+                }
+            }
+        }
+        results
+    }
+
     pub fn discover_mods(&self, query: &str, kind: ModKind, engine: &EngineId) -> Vec<ModEntry> {
         let mut results = Vec::new();
         for provider in &self.mod_providers {

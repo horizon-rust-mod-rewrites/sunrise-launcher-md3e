@@ -52,6 +52,8 @@ pub struct ModEntry {
     pub enabled: bool,
     pub installed_path: Option<PathBuf>,
     pub download_url: Option<String>,
+    #[serde(default)]
+    pub icon_url: Option<String>,
     pub sha256: Option<String>,
     pub sha512: Option<String>,
     pub update_available: Option<String>,
@@ -93,6 +95,10 @@ pub trait ModProvider: Send + Sync {
     fn provider_id(&self) -> &str;
     fn display_name(&self) -> &str;
     fn supported_kinds(&self) -> Vec<ModKind>;
+    /// Returns strictly offline curated entries without performing any network requests.
+    fn curated_catalog(&self) -> Vec<ModEntry> {
+        Vec::new()
+    }
     fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>>;
 }
 
@@ -174,6 +180,7 @@ fn scan_installed_with_hashes(
             enabled,
             installed_path: Some(path),
             download_url: None,
+            icon_url: None,
             sha256,
             sha512: None,
             update_available: None,

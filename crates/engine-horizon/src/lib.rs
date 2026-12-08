@@ -208,12 +208,8 @@ impl ModProvider for HorizonModProvider {
         vec![ModKind::NativeMod, ModKind::ContentMod]
     }
 
-    fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
-        if engine.as_str() != HORIZON_ENGINE_ID {
-            return Ok(Vec::new());
-        }
-        let q = query.trim().to_ascii_lowercase();
-        let catalog = vec![
+    fn curated_catalog(&self) -> Vec<ModEntry> {
+        vec![
             ModEntry {
                 id: "horizon-sodium-rs".into(),
                 name: "Horizon Render Boost (Rust)".into(),
@@ -226,6 +222,7 @@ impl ModProvider for HorizonModProvider {
                 enabled: false,
                 installed_path: None,
                 download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
+                icon_url: None,
                 sha256: None,
                 sha512: None,
                 update_available: None,
@@ -242,15 +239,23 @@ impl ModProvider for HorizonModProvider {
                 enabled: false,
                 installed_path: None,
                 download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
+                icon_url: None,
                 sha256: None,
                 sha512: None,
                 update_available: None,
             },
-        ];
+        ]
+    }
 
-        let mut merged = catalog;
-        if (!q.is_empty() || matches!(kind, ModKind::NativeMod | ModKind::ContentMod))
-            && let Ok(live) = launcher_core::net::fetch_horizon_mod_registry(engine)
+    fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
+        if engine.as_str() != HORIZON_ENGINE_ID
+            || !matches!(kind, ModKind::NativeMod | ModKind::ContentMod)
+        {
+            return Ok(Vec::new());
+        }
+        let q = query.trim().to_ascii_lowercase();
+        let mut merged = self.curated_catalog();
+        if let Ok(live) = launcher_core::net::fetch_horizon_mod_registry(engine)
             && !live.is_empty()
         {
             let mut seen: std::collections::HashSet<String> =

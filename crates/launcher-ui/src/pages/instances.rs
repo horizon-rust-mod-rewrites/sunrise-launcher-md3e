@@ -117,6 +117,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     this.service.instances.selected_instance_id = Some(inst.id.clone());
                                     this.service.instances.instances.push(inst);
                                     let _ = this.service.save_all();
+                                    this.mods_page = 0;
+                                    this.live_modrinth_results.clear();
                                     this.refresh_worlds_cache();
                                     this.refresh_installed_mods_cache();
                                     this.set_status("Created new Sunrise instance.", cx);
@@ -144,6 +146,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     this.service.instances.selected_instance_id = Some(inst.id.clone());
                                     this.service.instances.instances.push(inst);
                                     let _ = this.service.save_all();
+                                    this.mods_page = 0;
+                                    this.live_modrinth_results.clear();
                                     this.refresh_worlds_cache();
                                     this.refresh_installed_mods_cache();
                                     this.set_status("Created new Horizon Rust instance.", cx);
@@ -169,6 +173,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.service.instances.selected_instance_id = Some(id_for_click.clone());
                             let _ = this.service.save_all();
+                            this.mods_page = 0;
+                            this.live_modrinth_results.clear();
                             this.refresh_worlds_cache();
                             this.refresh_installed_mods_cache();
                             cx.notify();
@@ -221,6 +227,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                             this.service.instances.selected_instance_id = Some(dup.id.clone());
                                             this.service.instances.instances.push(dup);
                                             let _ = this.service.save_all();
+                                            this.mods_page = 0;
+                                            this.live_modrinth_results.clear();
                                             this.set_status("Duplicated selected instance.", cx);
                                         }
                                     }))
@@ -291,6 +299,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                         if let Some(id) = this.service.instances.selected_instance_id.clone() {
                                             match this.service.instance_delete(&id) {
                                                 Ok(()) => {
+                                                    this.mods_page = 0;
+                                                    this.live_modrinth_results.clear();
                                                     this.refresh_worlds_cache();
                                                     this.refresh_installed_mods_cache();
                                                     this.set_status("Deleted instance.", cx);

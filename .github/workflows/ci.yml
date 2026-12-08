@@ -39,11 +39,6 @@ jobs:
             ui_bin: sunrise-launcher-md3e
             cli_bin: sunrise-launcher-cli
             archive_ext: tar.gz
-          - os: macos-latest
-            target_name: macos-arm64
-            ui_bin: sunrise-launcher-md3e
-            cli_bin: sunrise-launcher-cli
-            archive_ext: tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -114,12 +109,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [test-core, build-ui]
-    if: >-
-      always() &&
-      needs.test-core.result == 'success' &&
-      needs.build-ui.result != 'cancelled' &&
-      github.event_name == 'push' &&
-      (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -136,4 +126,58 @@ jobs:
           name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Nightly ({0})', github.sha) }}
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           files: artifacts/*
+          generate_release_notes: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
+  build-macos:
+    name: Build (macos-arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (UI + CLI)
+        run: cargo build --release -p sunrise-launcher-ui -p sunrise-launcher-cli
+
+      - name: Package & compute SHA-256 checksums (macOS)
+        run: |
+          mkdir -p dist
+          cp target/release/sunrise-launcher-md3e dist/
+          cp target/release/sunrise-launcher-cli dist/
+          tar -czf sunrise-launcher-md3e-macos-arm64.tar.gz -C dist .
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum sunrise-launcher-md3e-macos-arm64.tar.gz > sunrise-launcher-md3e-macos-arm64.tar.gz.sha256
+          else
+            shasum -a 256 sunrise-launcher-md3e-macos-arm64.tar.gz > sunrise-launcher-md3e-macos-arm64.tar.gz.sha256
+          fi
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunrise-launcher-md3e-macos-arm64
+          path: |
+            sunrise-launcher-md3e-macos-arm64.tar.gz
+            sunrise-launcher-md3e-macos-arm64.tar.gz.sha256
+          if-no-files-found: error
+
+  release-macos:
+    name: Attach macOS to GitHub Release
+    needs: [test-core, build-macos]
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sunrise-launcher-md3e-macos-arm64
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'nightly' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Nightly ({0})', github.sha) }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          files: |
+            artifacts/sunrise-launcher-md3e-macos-arm64.tar.gz
+            artifacts/sunrise-launcher-md3e-macos-arm64.tar.gz.sha256
           generate_release_notes: ${{ startsWith(github.ref, 'refs/tags/v') }}

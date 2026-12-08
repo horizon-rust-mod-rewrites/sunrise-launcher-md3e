@@ -255,9 +255,8 @@ impl ModProvider for SunriseModProvider {
         ]
     }
 
-    fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
-        let q = query.trim().to_ascii_lowercase();
-        let catalog = vec![
+    fn curated_catalog(&self) -> Vec<ModEntry> {
+        vec![
             ModEntry {
                 id: "sunrise-extras-hud".into(),
                 name: "Sunrise HUD Extras".into(),
@@ -270,6 +269,7 @@ impl ModProvider for SunriseModProvider {
                 enabled: false,
                 installed_path: None,
                 download_url: Some("https://github.com/sunrise-org/sunrise-mods".into()),
+                icon_url: None,
                 sha256: None,
                 sha512: None,
                 update_available: None,
@@ -286,6 +286,7 @@ impl ModProvider for SunriseModProvider {
                 enabled: false,
                 installed_path: None,
                 download_url: Some("https://github.com/sunrise-org/sunrise-mods".into()),
+                icon_url: None,
                 sha256: None,
                 sha512: None,
                 update_available: None,
@@ -305,6 +306,7 @@ impl ModProvider for SunriseModProvider {
                 enabled: false,
                 installed_path: None,
                 download_url: Some("https://modrinth.com/resourcepack/faithful-32x".into()),
+                icon_url: None,
                 sha256: None,
                 sha512: None,
                 update_available: None,
@@ -324,6 +326,7 @@ impl ModProvider for SunriseModProvider {
                 enabled: false,
                 installed_path: None,
                 download_url: Some("https://modrinth.com/shader/complementary-unbound".into()),
+                icon_url: None,
                 sha256: None,
                 sha512: None,
                 update_available: None,
@@ -343,15 +346,19 @@ impl ModProvider for SunriseModProvider {
                 enabled: false,
                 installed_path: None,
                 download_url: Some("https://modrinth.com/datapack/terralith".into()),
+                icon_url: None,
                 sha256: None,
                 sha512: None,
                 update_available: None,
             },
-        ];
+        ]
+    }
 
-        let mut merged = catalog;
-        if matches!(kind, ModKind::NativeMod | ModKind::ContentMod)
-            && (!q.is_empty() || engine.as_str() == SUNRISE_ENGINE_ID)
+    fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut merged = self.curated_catalog();
+        if engine.as_str() == SUNRISE_ENGINE_ID
+            && matches!(kind, ModKind::NativeMod | ModKind::ContentMod)
             && let Ok(live) = launcher_core::net::fetch_sunrise_mod_registry(engine)
             && !live.is_empty()
         {
