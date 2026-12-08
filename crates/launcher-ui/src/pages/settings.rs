@@ -276,6 +276,16 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 .unwrap_or_else(|| "Auto-detect".into())
                         ),
                     ))
+                    .when_some(
+                        app.service.settings.minecraft_install_dir.clone(),
+                        |el, configured_dir| {
+                            let resolved = launcher_core::mc_install::resolve_minecraft_base(&configured_dir);
+                            el.child(supporting_info(
+                                "mc-install-resolved",
+                                format!("Resolved game files: {}", resolved.display()),
+                            ))
+                        },
+                    )
                     .child(
                         div()
                             .flex()
@@ -294,12 +304,14 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 MaterialButton::new("mc-dir-save-btn")
                                     .variant(ButtonVariant::Filled)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let val = this.mc_dir_input.read(cx).value().trim().to_string();
-                                        this.service.settings.minecraft_install_dir = if val.is_empty() {
-                                            None
-                                        } else {
-                                            Some(std::path::PathBuf::from(val))
-                                        };
+                                        let raw = this.mc_dir_input.read(cx).value().to_string();
+                                        let cleaned = launcher_core::mc_install::clean_user_path(&raw);
+                                        this.service.settings.minecraft_install_dir =
+                                            if cleaned.as_os_str().is_empty() {
+                                                None
+                                            } else {
+                                                Some(cleaned)
+                                            };
                                         let _ = this.service.save_all();
                                         this.refresh_mc_installs_cache();
                                         this.set_status("Updated Minecraft installation path.", cx);

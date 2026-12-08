@@ -64,6 +64,89 @@ fn safe_get(url: &str, accept: Option<&str>, read_timeout_secs: u64) -> Result<u
     bail!("Exceeded maximum safe redirect hops ({MAX_REDIRECT_HOPS}) starting from {url}");
 }
 
+pub(crate) fn fetch_safe_bytes(url: &str, read_timeout_secs: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let resp = safe_get(url, None, read_timeout_secs)?;
+    let mut bytes = Vec::new();
+    resp.into_reader().read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn download_verified_sha1(
+    url: &str,
+    dest: &Path,
+    expected_sha1: &str,
+    read_timeout_secs: u64,
+) -> Result<()> {
+    let want = expected_sha1.trim().to_ascii_lowercase();
+    if dest.is_file()
+        && crate::security::sha1_file(dest)
+            .is_ok_and(|actual| actual.eq_ignore_ascii_case(&want))
+    {
+        return Ok(());
+    }
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let file_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".into());
+    let pid = std::process::id();
+    let tmp = dest.with_file_name(format!(".{file_name}.part-{pid}"));
+
+    let resp = safe_get(url, None, read_timeout_secs)?;
+    let write_res = (|| -> Result<()> {
+        let mut reader = resp.into_reader();
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::copy(&mut reader, &mut file)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let actual = match crate::security::sha1_file(&tmp) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if !actual.eq_ignore_ascii_case(&want) {
+        let _ = std::fs::remove_file(&tmp);
+        bail!(
+            "SHA-1 mismatch for downloaded {}: expected {want}, got {actual}",
+            dest.display()
+        );
+    }
+
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        #[cfg(windows)]
+        {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                std::thread::sleep(Duration::from_millis(25));
+                let _ = std::fs::remove_file(dest);
+                if std::fs::rename(&tmp, dest).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
