@@ -367,6 +367,7 @@ fn parse_gh_releases(
             resources_dir: None,
             download_url: Some(asset.browser_download_url.clone()),
             sha256,
+            commit: None,
             published_at: rel.published_at,
         });
     }
@@ -623,6 +624,9 @@ pub fn search_modrinth_packs(query: &str, kind: ModKind, engine: &EngineId) -> R
                 sha256: None,
                 sha512: None,
                 update_available: None,
+                native_pin: None,
+                uses_mixins: false,
+                compatible_builds: Vec::new(),
             }
         })
         .collect())
@@ -764,6 +768,8 @@ pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             .unwrap_or("horizon-community")
             .to_string();
 
+        let uses_mixins = item["uses_mixins"].as_bool().unwrap_or(false);
+
         out.push(ModEntry {
             id: if id.is_empty() { sanitize_path_segment(&name) } else { id },
             name,
@@ -784,6 +790,9 @@ pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             sha256: item["sha256"].as_str().map(str::to_string),
             sha512: item["sha512"].as_str().map(str::to_string),
             update_available: None,
+            native_pin: None,
+            uses_mixins,
+            compatible_builds: Vec::new(),
         });
     }
     store_cached_registry("horizon", &out);
@@ -876,6 +885,19 @@ pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             .unwrap_or("sunrise-community")
             .to_string();
 
+        let native_pin = latest_release
+            .and_then(|r| r["sunrise"].as_str())
+            .map(str::to_string);
+        let compatible_builds = latest_release
+            .and_then(|r| r["fits"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let uses_mixins = item["uses_mixins"].as_bool().unwrap_or(false);
+
         out.push(ModEntry {
             id: if id.is_empty() { sanitize_path_segment(&name) } else { id },
             name,
@@ -896,6 +918,9 @@ pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             sha256,
             sha512: item["sha512"].as_str().map(str::to_string),
             update_available: None,
+            native_pin,
+            uses_mixins,
+            compatible_builds,
         });
     }
     store_cached_registry("sunrise", &out);
@@ -1053,13 +1078,143 @@ pub fn install_mod_entry(
         exp512.as_deref(),
     )?;
 
+    let mut final_path = dest_path;
+    let mut final_kind = entry.kind;
     let mut installed = entry.clone();
     installed.version = resolved_ver;
+
+    if matches!(entry.kind, ModKind::NativeMod | ModKind::ContentMod)
+        && let Some(meta) = crate::native_mods::package::inspect_mod_metadata(&final_path)
+    {
+        if meta.is_native && final_kind == ModKind::ContentMod {
+            let native_dir = instance_game_dir.join(ModKind::NativeMod.folder_name(engine));
+            std::fs::create_dir_all(&native_dir)?;
+            let target_path = native_dir.join(&filename);
+            if target_path != final_path {
+                if std::fs::rename(&final_path, &target_path).is_err() {
+                    std::fs::copy(&final_path, &target_path)?;
+                    let _ = std::fs::remove_file(&final_path);
+                }
+                final_path = target_path;
+            }
+            final_kind = ModKind::NativeMod;
+        }
+        installed.id = meta.id.clone();
+        if !meta.name.is_empty() {
+            installed.name = meta.name;
+        }
+        if !meta.version.is_empty() {
+            installed.version = meta.version;
+        }
+        installed.native_pin = meta.native_pin;
+        installed.uses_mixins = meta.uses_mixins;
+        crate::mods::set_mod_enabled_in_list(instance_game_dir, engine, &meta.id, true)?;
+    }
+
+    installed.kind = final_kind;
     installed.enabled = true;
-    installed.installed_path = Some(dest_path);
+    installed.installed_path = Some(final_path);
     installed.sha256 = Some(sha256);
     installed.sha512 = exp512;
     Ok(installed)
+}
+
+fn copy_native_mod_dir_filtered(src_root: &Path, src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || (src == src_root && name == "target") {
+            continue;
+        }
+        let out = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_native_mod_dir_filtered(src_root, &p, &out)?;
+        } else if meta.is_file() {
+            std::fs::copy(&p, &out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates and imports a local `.smod`/`.hmod` archive or unpacked native mod project folder
+/// into `<instance_game_dir>/<native_mods_dir>/`, enabling it in `sunrise-mods.txt`/`horizon-mods.txt`.
+pub fn import_local_native_mod(
+    source_path: &Path,
+    instance_game_dir: &Path,
+    engine: &EngineId,
+) -> Result<ModEntry> {
+    let bundle = crate::native_mods::package::read_bundle(source_path)?;
+    let dest_dir = instance_game_dir.join(ModKind::NativeMod.folder_name(engine));
+    std::fs::create_dir_all(&dest_dir)?;
+
+    let (dest_path, sha256) = if source_path.is_file() {
+        let raw_name = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mod.smod");
+        let clean_name = raw_name.strip_suffix(".disabled").unwrap_or(raw_name);
+        let target_name = if clean_name.ends_with(".smod") || clean_name.ends_with(".hmod") {
+            sanitize_path_segment(clean_name)
+        } else {
+            let ext = if engine.as_str() == "horizon" {
+                "hmod"
+            } else {
+                "smod"
+            };
+            format!("{}.{ext}", sanitize_path_segment(&bundle.manifest.id))
+        };
+        let dst = dest_dir.join(target_name);
+        std::fs::copy(source_path, &dst)?;
+        let digest = sha256_file(&dst)?;
+        (dst, Some(digest))
+    } else {
+        let dst = dest_dir.join(sanitize_path_segment(&bundle.manifest.id));
+        if dst.exists() {
+            std::fs::remove_dir_all(&dst)?;
+        }
+        copy_native_mod_dir_filtered(source_path, source_path, &dst)?;
+        (dst, Some(bundle.content_digest.clone()))
+    };
+
+    crate::mods::set_mod_enabled_in_list(instance_game_dir, engine, &bundle.manifest.id, true)?;
+
+    let author = if bundle.manifest.authors.is_empty() {
+        "Local".to_string()
+    } else {
+        bundle.manifest.authors.join(", ")
+    };
+    let summary = if bundle.manifest.description.trim().is_empty() {
+        "Imported local native Rust mod".to_string()
+    } else {
+        bundle.manifest.description.clone()
+    };
+
+    Ok(ModEntry {
+        id: bundle.manifest.id,
+        name: bundle.manifest.name,
+        summary,
+        version: bundle.manifest.version,
+        author,
+        kind: ModKind::NativeMod,
+        source: "Local Import".into(),
+        compatible_engines: vec![engine.clone()],
+        enabled: true,
+        installed_path: Some(dest_path),
+        download_url: None,
+        icon_url: None,
+        sha256,
+        sha512: None,
+        update_available: None,
+        native_pin: Some(bundle.manifest.native.engine_commit),
+        uses_mixins: bundle.manifest.native.has_mixins,
+        compatible_builds: Vec::new(),
+    })
 }
 
 /// Downloads a file from a verified safe HTTPS URL into a temporary `.part` file, validates
@@ -1339,5 +1494,57 @@ mod tests {
         assert_eq!(icon_cache_extension(&webp_url), "webp");
         let png_url = Url::parse("https://dl.playhorizon.dev/mods/pages/icons/skins_3d.png").unwrap();
         assert_eq!(icon_cache_extension(&png_url), "png");
+    }
+
+    #[test]
+    fn imports_local_native_smod_and_rejects_non_native() {
+        let dir = std::env::temp_dir().join(format!("sunrise-import-nativemod-{}", uuid::Uuid::new_v4()));
+        let game_dir = dir.join("instance");
+        std::fs::create_dir_all(&game_dir).unwrap();
+
+        let valid_smod = dir.join("demo_native.smod.disabled");
+        {
+            let file = std::fs::File::create(&valid_smod).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("sunrise-mod.toml", opts).unwrap();
+            zw.write_all(
+                b"id = 'demo_native'\nname = 'Demo Native'\nversion = '1.2.3'\n[native]\ngame = '26.3'\nsunrise = '814d486a73389a36d02a4e5b1e04e43edd13a439'\n",
+            )
+            .unwrap();
+            zw.start_file("Cargo.toml", opts).unwrap();
+            zw.write_all(b"[package]\nname = 'demo_native'\nversion = '1.2.3'\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let engine = EngineId::new("sunrise");
+        let entry = import_local_native_mod(&valid_smod, &game_dir, &engine).unwrap();
+        assert_eq!(entry.id, "demo_native");
+        assert_eq!(entry.kind, ModKind::NativeMod);
+        assert!(entry.enabled);
+        let dest = entry.installed_path.unwrap();
+        assert!(dest.ends_with("sunrise-native-mods/demo_native.smod"));
+        assert!(dest.is_file());
+        let mod_list = std::fs::read_to_string(game_dir.join("sunrise-mods.txt")).unwrap();
+        assert!(mod_list.contains("mod.demo_native:true"));
+
+        let content_only = dir.join("content_only.smod");
+        {
+            let file = std::fs::File::create(&content_only).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("sunrise-mod.toml", opts).unwrap();
+            zw.write_all(b"id = 'content_only'\nname = 'Content'\nversion = '0.1.0'\n")
+                .unwrap();
+            zw.start_file("Cargo.toml", opts).unwrap();
+            zw.write_all(b"[package]\nname = 'content_only'\nversion = '0.1.0'\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let err = import_local_native_mod(&content_only, &game_dir, &engine).unwrap_err();
+        assert!(err.to_string().contains("[native]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

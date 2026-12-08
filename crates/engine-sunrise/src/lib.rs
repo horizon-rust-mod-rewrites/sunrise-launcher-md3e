@@ -77,6 +77,7 @@ impl EngineAdapter for SunriseEngine {
                 resources_dir: None,
                 download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
+                commit: None,
                 published_at: None,
             },
             GameBuild {
@@ -91,6 +92,7 @@ impl EngineAdapter for SunriseEngine {
                 resources_dir: None,
                 download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
+                commit: None,
                 published_at: None,
             },
             GameBuild {
@@ -105,6 +107,7 @@ impl EngineAdapter for SunriseEngine {
                 resources_dir: None,
                 download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
+                commit: None,
                 published_at: None,
             },
         ]
@@ -273,6 +276,9 @@ impl ModProvider for SunriseModProvider {
                 sha256: None,
                 sha512: None,
                 update_available: None,
+                native_pin: None,
+                uses_mixins: false,
+                compatible_builds: Vec::new(),
             },
             ModEntry {
                 id: "sunrise-copper-tools".into(),
@@ -290,6 +296,9 @@ impl ModProvider for SunriseModProvider {
                 sha256: None,
                 sha512: None,
                 update_available: None,
+                native_pin: None,
+                uses_mixins: false,
+                compatible_builds: Vec::new(),
             },
             ModEntry {
                 id: "faithful-32x".into(),
@@ -310,6 +319,9 @@ impl ModProvider for SunriseModProvider {
                 sha256: None,
                 sha512: None,
                 update_available: None,
+                native_pin: None,
+                uses_mixins: false,
+                compatible_builds: Vec::new(),
             },
             ModEntry {
                 id: "complementary-unbound".into(),
@@ -330,6 +342,9 @@ impl ModProvider for SunriseModProvider {
                 sha256: None,
                 sha512: None,
                 update_available: None,
+                native_pin: None,
+                uses_mixins: false,
+                compatible_builds: Vec::new(),
             },
             ModEntry {
                 id: "terralith".into(),
@@ -350,6 +365,9 @@ impl ModProvider for SunriseModProvider {
                 sha256: None,
                 sha512: None,
                 update_available: None,
+                native_pin: None,
+                uses_mixins: false,
+                compatible_builds: Vec::new(),
             },
         ]
     }

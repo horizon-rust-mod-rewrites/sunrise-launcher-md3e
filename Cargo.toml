@@ -26,13 +26,17 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
+flate2 = "1"
 md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+toml = "0.8"
 ureq = { version = "2", features = ["json"] }
 url = "2"
 uuid = { version = "1", features = ["v3", "v4", "serde"] }
+xz4rust = { version = "0.2", default-features = false, features = ["std", "crc64"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Material 3 Expressive GPUI stack

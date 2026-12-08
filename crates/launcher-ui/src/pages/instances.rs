@@ -119,6 +119,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     let _ = this.service.save_all();
                                     this.mods_page = 0;
                                     this.live_modrinth_results.clear();
+                                    this.last_native_check = None;
                                     this.refresh_worlds_cache();
                                     this.refresh_installed_mods_cache();
                                     this.set_status("Created new Sunrise instance.", cx);
@@ -148,6 +149,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     let _ = this.service.save_all();
                                     this.mods_page = 0;
                                     this.live_modrinth_results.clear();
+                                    this.last_native_check = None;
                                     this.refresh_worlds_cache();
                                     this.refresh_installed_mods_cache();
                                     this.set_status("Created new Horizon Rust instance.", cx);
@@ -175,6 +177,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             let _ = this.service.save_all();
                             this.mods_page = 0;
                             this.live_modrinth_results.clear();
+                            this.last_native_check = None;
                             this.refresh_worlds_cache();
                             this.refresh_installed_mods_cache();
                             cx.notify();
@@ -229,6 +232,9 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                             let _ = this.service.save_all();
                                             this.mods_page = 0;
                                             this.live_modrinth_results.clear();
+                                            this.last_native_check = None;
+                                            this.refresh_worlds_cache();
+                                            this.refresh_installed_mods_cache();
                                             this.set_status("Duplicated selected instance.", cx);
                                         }
                                     }))
@@ -280,6 +286,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                         match source {
                                             Some(dir) => match this.service.import_minecraft_into_selected(&dir) {
                                                 Ok(n) => {
+                                                    this.last_native_check = None;
                                                     this.refresh_worlds_cache();
                                                     this.refresh_installed_mods_cache();
                                                     this.set_status(format!("Imported {n} file(s) from {}", dir.display()), cx);
@@ -301,6 +308,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                                 Ok(()) => {
                                                     this.mods_page = 0;
                                                     this.live_modrinth_results.clear();
+                                                    this.last_native_check = None;
                                                     this.refresh_worlds_cache();
                                                     this.refresh_installed_mods_cache();
                                                     this.set_status("Deleted instance.", cx);
@@ -348,7 +356,11 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                                 return;
                                             }
                                             match this.service.import_local_build(std::path::Path::new(&path_str), &eng) {
-                                                Ok(b) => this.set_status(format!("Imported local build {}", b.version), cx),
+                                                Ok(b) => {
+                                                    this.last_native_check = None;
+                                                    this.refresh_native_status_cache();
+                                                    this.set_status(format!("Imported local build {}", b.version), cx);
+                                                }
                                                 Err(e) => this.set_status(format!("Import build failed: {e}"), cx),
                                             }
                                         }
@@ -386,6 +398,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                         if let Some(inst) = this.service.instances.selected_mut() {
                                             inst.pinned_version = Some(ver.clone());
                                             let _ = this.service.save_all();
+                                            this.last_native_check = None;
+                                            this.refresh_native_status_cache();
                                             this.set_status(format!("Pinned version {ver}"), cx);
                                         }
                                     }))

@@ -107,6 +107,8 @@ pub struct StorageReport {
     pub instances_bytes: u64,
     pub caches_bytes: u64,
     pub servers_bytes: u64,
+    #[serde(default)]
+    pub native_bytes: u64,
 }
 
 impl StorageReport {
@@ -116,11 +118,16 @@ impl StorageReport {
             instances_bytes: folder_bytes(&root.join("instances")),
             caches_bytes: folder_bytes(&root.join("cache")),
             servers_bytes: folder_bytes(&root.join("servers")),
+            native_bytes: folder_bytes(&root.join("native")),
         }
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.builds_bytes + self.instances_bytes + self.caches_bytes + self.servers_bytes
+        self.builds_bytes
+            + self.instances_bytes
+            + self.caches_bytes
+            + self.servers_bytes
+            + self.native_bytes
     }
 
     pub fn clear_caches(root: &Path) -> Result<u64> {
@@ -129,6 +136,27 @@ impl StorageReport {
         if cache.exists() {
             std::fs::remove_dir_all(&cache)?;
             std::fs::create_dir_all(&cache)?;
+        }
+        Ok(freed)
+    }
+
+    pub fn clear_native_caches(root: &Path) -> Result<u64> {
+        let mut freed = 0u64;
+        for sub in ["w", "tmp"] {
+            let dir = root.join("native").join(sub);
+            if dir.exists() {
+                freed = freed.saturating_add(folder_bytes(&dir));
+                std::fs::remove_dir_all(&dir)?;
+            }
+        }
+        Ok(freed)
+    }
+
+    pub fn clear_all_native_data(root: &Path) -> Result<u64> {
+        let dir = root.join("native");
+        let freed = folder_bytes(&dir);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
         }
         Ok(freed)
     }

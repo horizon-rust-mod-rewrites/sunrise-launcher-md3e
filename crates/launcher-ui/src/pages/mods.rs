@@ -4,7 +4,10 @@ use crate::app::LauncherApp;
 use gpui::{ObjectFit, prelude::*, *};
 use gpui_kit_material::prelude::*;
 use launcher_core::engine::EngineId;
-use launcher_core::mods::{ModEntry, ModKind, toggle_installed_mod};
+use launcher_core::mods::{
+    ModEntry, ModKind, toggle_installed_mod, toggle_installed_mod_for_instance,
+};
+use launcher_core::native_mods::{ModCheckVerdict, NativeModStatus};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -101,11 +104,18 @@ fn pagination_indices(current_page: usize, total_pages: usize) -> Vec<usize> {
 }
 
 pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElement {
-    let active_engine = app
-        .service
-        .selected_instance()
+    let selected_instance = app.service.selected_instance();
+    let selected_inst_id = selected_instance
+        .map(|i| i.id.clone())
+        .unwrap_or_default();
+    let active_engine = selected_instance
         .map(|i| i.engine.clone())
         .unwrap_or_else(|| EngineId::new("sunrise"));
+    let supports_native = app
+        .service
+        .engines
+        .get(&active_engine)
+        .is_some_and(|e| e.capabilities().supports_native_rust_mods);
 
     let tabs = vec![
         TabItem::new("discover", "Discover"),
@@ -353,6 +363,216 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                         }),
                 ),
         )
+        .when(supports_native, |el| {
+            let (native_chip_label, native_chip_kind, native_desc, native_none) =
+                match &app.cached_native_status {
+                    NativeModStatus::NoNativeMods => (
+                        "No Enabled Native Mods".to_string(),
+                        StatusKind::Neutral,
+                        "Install or enable a native Rust mod (.smod / .hmod), or import a local package below.".to_string(),
+                        true,
+                    ),
+                    NativeModStatus::UpToDate {
+                        base_version,
+                        build_key,
+                        built_mod_ids,
+                        left_out,
+                        ..
+                    } => {
+                        let extra = if left_out.is_empty() {
+                            String::new()
+                        } else {
+                            let names: Vec<String> =
+                                left_out.iter().map(|m| m.id.clone()).collect();
+                            format!(" • Skipped ({}): {}", left_out.len(), names.join(", "))
+                        };
+                        (
+                            format!("Ready ({})", built_mod_ids.len()),
+                            StatusKind::Success,
+                            format!(
+                                "Compiled {build_key} for {base_version} with: {}.{extra}",
+                                built_mod_ids.join(", ")
+                            ),
+                            false,
+                        )
+                    }
+                    NativeModStatus::NeedsBuild { reason, .. } => (
+                        "Build Required".to_string(),
+                        StatusKind::Warning,
+                        reason.clone(),
+                        false,
+                    ),
+                };
+            let inst_for_build = selected_inst_id.clone();
+            let inst_for_check = selected_inst_id.clone();
+            let inst_missing = selected_inst_id.is_empty();
+            let step_text = app
+                .native_build_step
+                .as_deref()
+                .unwrap_or("Building native mods...")
+                .to_string();
+
+            el.child(
+                MaterialCard::new("native-mods-compiler-card", CardVariant::Outlined).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rem(0.75))
+                        .p(rem(1.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(rem(0.5))
+                                .child(section_title(
+                                    "mods-native-title",
+                                    "Native Rust Mods Compiler & Import",
+                                ))
+                                .child(status_fact_chip(
+                                    "mods-native-status-chip",
+                                    native_chip_label,
+                                    native_chip_kind,
+                                )),
+                        )
+                        .child(supporting_info("mods-native-desc", native_desc))
+                        .when(app.is_building_native, |el| {
+                            el.child(notice_banner(
+                                "mods-native-step-banner",
+                                NoticeKind::Info,
+                                step_text,
+                            ))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(rem(0.5))
+                                .child(
+                                    MaterialButton::new("mods-build-native-btn")
+                                        .variant(ButtonVariant::Filled)
+                                        .button_size(ButtonSize::Small)
+                                        .disabled(
+                                            inst_missing
+                                                || app.is_building_native
+                                                || app.is_downloading
+                                                || native_none,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_background_native_build(
+                                                inst_for_build.clone(),
+                                                false,
+                                                None,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Build Native Mods"),
+                                )
+                                .when(app.is_building_native, |el| {
+                                    el.child(
+                                        MaterialButton::new("mods-cancel-native-btn")
+                                            .variant(ButtonVariant::Outlined)
+                                            .button_size(ButtonSize::Small)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_native_build(cx);
+                                            }))
+                                            .child("Cancel Build"),
+                                    )
+                                })
+                                .child(
+                                    MaterialButton::new("mods-check-native-btn")
+                                        .variant(ButtonVariant::Tonal)
+                                        .button_size(ButtonSize::Small)
+                                        .disabled(
+                                            inst_missing
+                                                || app.is_checking_native
+                                                || app.is_building_native
+                                                || native_none,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_background_native_check(
+                                                inst_for_check.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(if app.is_checking_native {
+                                            "Checking..."
+                                        } else {
+                                            "Check Compatibility"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(rem(0.5))
+                                .child(
+                                    div().w(px(300.0)).child(
+                                        TextField::new(
+                                            "local-native-mod-field",
+                                            &app.local_mod_path_input,
+                                        )
+                                        .variant(TextFieldVariant::Outlined)
+                                        .placeholder(
+                                            "Path to local .smod / .hmod or unpacked mod folder...",
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    MaterialButton::new("import-local-native-mod-btn")
+                                        .variant(ButtonVariant::Tonal)
+                                        .button_size(ButtonSize::Small)
+                                        .disabled(inst_missing || app.is_building_native)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let raw = this
+                                                .local_mod_path_input
+                                                .read(cx)
+                                                .value()
+                                                .to_string();
+                                            let cleaned =
+                                                launcher_core::mc_install::clean_user_path(&raw);
+                                            if cleaned.as_os_str().is_empty() {
+                                                this.set_status(
+                                                    "Enter a path to a .smod, .hmod, or mod project folder first.",
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            match this
+                                                .service
+                                                .import_local_native_mod_into_selected(&cleaned)
+                                            {
+                                                Ok(entry) => {
+                                                    this.last_native_check = None;
+                                                    this.refresh_installed_mods_cache();
+                                                    this.refresh_storage_cache();
+                                                    this.set_status(
+                                                        format!(
+                                                            "Imported native mod '{}' ({})!",
+                                                            entry.name, entry.id
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(err) => this.set_status(
+                                                    format!("Import failed: {err}"),
+                                                    cx,
+                                                ),
+                                            }
+                                        }))
+                                        .child("Import Local Native Mod"),
+                                ),
+                        ),
+                ),
+            )
+        })
         .when(is_loading_registry_banner, |el| {
             let label = if active_engine.as_str() == "horizon" {
                 "Horizon"
@@ -395,6 +615,28 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                             .as_deref()
                             .map(|h| format!("SHA-256: {}…", &h[..12.min(h.len())]))
                             .unwrap_or_else(|| "Hash: On demand".into());
+                        let pin_chip = m
+                            .native_pin
+                            .as_deref()
+                            .map(|pin| format!("Pin: {}", &pin[..8.min(pin.len())]));
+                        let check_chip: Option<(String, StatusKind)> = app
+                            .last_native_check
+                            .as_ref()
+                            .and_then(|rep| rep.mods.iter().find(|e| e.id == m.id))
+                            .map(|e| match &e.status {
+                                ModCheckVerdict::MadeFor => {
+                                    ("Compatible".to_string(), StatusKind::Success)
+                                }
+                                ModCheckVerdict::Fits { .. } => {
+                                    ("Fits Build".to_string(), StatusKind::Success)
+                                }
+                                ModCheckVerdict::Incompatible { .. } => {
+                                    ("Incompatible".to_string(), StatusKind::Danger)
+                                }
+                                ModCheckVerdict::Refused { .. } => {
+                                    ("Refused".to_string(), StatusKind::Danger)
+                                }
+                            });
 
                         MaterialCard::new(
                             format!("mod-card-{current_page}-{idx}-{}", m.id),
@@ -456,6 +698,27 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                             m.kind.label(),
                                                             StatusKind::Tonal,
                                                         ))
+                                                        .when(m.uses_mixins, |el| {
+                                                            el.child(status_fact_chip(
+                                                                format!("mod-mixins-{current_page}-{idx}-{}", m.id),
+                                                                "Mixins",
+                                                                StatusKind::Warning,
+                                                            ))
+                                                        })
+                                                        .when_some(pin_chip, |el, label| {
+                                                            el.child(status_fact_chip(
+                                                                format!("mod-pin-{current_page}-{idx}-{}", m.id),
+                                                                label,
+                                                                StatusKind::Neutral,
+                                                            ))
+                                                        })
+                                                        .when_some(check_chip, |el, (label, kind)| {
+                                                            el.child(status_fact_chip(
+                                                                format!("mod-check-{current_page}-{idx}-{}", m.id),
+                                                                label,
+                                                                kind,
+                                                            ))
+                                                        })
                                                         .child(status_fact_chip(
                                                             format!("mod-src-{current_page}-{idx}-{}", m.id),
                                                             m.source.clone(),
@@ -521,10 +784,25 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                             .button_size(ButtonSize::Small)
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    match toggle_installed_mod(
-                                                                        &path_for_toggle,
-                                                                    ) {
+                                                                    let res = if let Some(inst) =
+                                                                        this.service
+                                                                            .selected_instance()
+                                                                            .cloned()
+                                                                    {
+                                                                        toggle_installed_mod_for_instance(
+                                                                            &path_for_toggle,
+                                                                            &inst.game_dir,
+                                                                            &inst.engine,
+                                                                        )
+                                                                    } else {
+                                                                        toggle_installed_mod(
+                                                                            &path_for_toggle,
+                                                                        )
+                                                                    };
+                                                                    match res {
                                                                         Ok(_) => {
+                                                                            this.last_native_check =
+                                                                                None;
                                                                             this.refresh_installed_mods_cache();
                                                                             let action =
                                                                                 if is_enabled {
@@ -565,6 +843,8 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                                         &path_for_remove,
                                                                     ) {
                                                                         Ok(()) => {
+                                                                            this.last_native_check =
+                                                                                None;
                                                                             this.refresh_installed_mods_cache();
                                                                             this.refresh_storage_cache();
                                                                             this.set_status(

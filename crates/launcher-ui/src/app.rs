@@ -9,6 +9,10 @@ use launcher_core::console::LogLevel;
 use launcher_core::engine::EngineId;
 use launcher_core::i18n::translate;
 use launcher_core::mods::{ModEntry, ModKind};
+use launcher_core::native_mods::{
+    NativeBuildCancellation, NativeBuildOptions, NativeBuildOutcome, NativeBuildStep,
+    NativeCheckReport, NativeModStatus,
+};
 use launcher_core::net::DownloadedBuild;
 use launcher_core::settings::AppearanceMode;
 use launcher_core::storage::StorageReport;
@@ -85,6 +89,12 @@ pub struct LauncherApp {
     pub server_tab: String,
     pub selected_server_idx: usize,
     pub is_downloading: bool,
+    pub is_building_native: bool,
+    pub is_checking_native: bool,
+    pub native_build_step: Option<String>,
+    pub native_build_cancel: Option<NativeBuildCancellation>,
+    pub cached_native_status: NativeModStatus,
+    pub last_native_check: Option<NativeCheckReport>,
     pub is_searching_modrinth: bool,
     pub is_uploading_log: bool,
     pub is_preparing: bool,
@@ -102,6 +112,7 @@ pub struct LauncherApp {
     pub cached_storage_report: StorageReport,
     pub status_banner: Option<String>,
     pub mods_search_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub local_mod_path_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub profile_name_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub skin_path_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub instance_name_input: gpui::Entity<gpui_kit::base::input::InputState>,
@@ -119,12 +130,17 @@ impl LauncherApp {
             .selected_instance()
             .map(|inst| service.installed_all_mods(inst))
             .unwrap_or_default();
+        let cached_native_status = service
+            .selected_instance()
+            .and_then(|inst| service.native_mod_status(&inst.id).ok())
+            .unwrap_or_default();
         let cached_worlds = service.worlds_for_selected();
         let cached_screenshots = service.screenshots_for_selected();
         let detected_mc_installs = service.detect_minecraft_installations();
         let cached_storage_report = service.storage_report();
 
         let mods_search_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let local_mod_path_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let profile_name_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let skin_path_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let instance_name_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
@@ -152,6 +168,12 @@ impl LauncherApp {
             server_tab: "overview".into(),
             selected_server_idx: 0,
             is_downloading: false,
+            is_building_native: false,
+            is_checking_native: false,
+            native_build_step: None,
+            native_build_cancel: None,
+            cached_native_status,
+            last_native_check: None,
             is_searching_modrinth: false,
             is_uploading_log: false,
             is_preparing: false,
@@ -169,6 +191,7 @@ impl LauncherApp {
             cached_storage_report,
             status_banner: None,
             mods_search_input,
+            local_mod_path_input,
             profile_name_input,
             skin_path_input,
             instance_name_input,
@@ -185,12 +208,21 @@ impl LauncherApp {
         translate(&self.service.settings.language, key)
     }
 
+    pub fn refresh_native_status_cache(&mut self) {
+        self.cached_native_status = self
+            .service
+            .selected_instance()
+            .and_then(|inst| self.service.native_mod_status(&inst.id).ok())
+            .unwrap_or_default();
+    }
+
     pub fn refresh_installed_mods_cache(&mut self) {
         self.cached_installed_mods = self
             .service
             .selected_instance()
             .map(|inst| self.service.installed_all_mods(inst))
             .unwrap_or_default();
+        self.refresh_native_status_cache();
     }
 
     pub fn refresh_worlds_cache(&mut self) {
@@ -208,7 +240,10 @@ impl LauncherApp {
 
     pub fn refresh_caches_for_route(&mut self) {
         match self.route {
-            Route::Home => self.refresh_mc_installs_cache(),
+            Route::Home => {
+                self.refresh_mc_installs_cache();
+                self.refresh_native_status_cache();
+            }
             Route::Mods => self.refresh_installed_mods_cache(),
             Route::Worlds => self.refresh_worlds_cache(),
             Route::Settings => {
@@ -226,6 +261,37 @@ impl LauncherApp {
         cx.notify();
     }
 
+    /// Launches an instance whose base build is already installed, triggering a non-blocking
+    /// background native mod build first if enabled native mods require compilation.
+    pub fn launch_ready_instance(
+        &mut self,
+        instance_id: String,
+        world_to_join: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.service.native_mod_status(&instance_id),
+            Ok(NativeModStatus::NeedsBuild { .. })
+        ) {
+            self.start_background_native_build(instance_id, true, world_to_join, cx);
+            return;
+        }
+        match self.service.launch_instance_with_options(
+            &instance_id,
+            world_to_join.as_deref(),
+            false,
+        ) {
+            Ok(()) => {
+                self.start_game_monitor(cx);
+                self.set_status(
+                    "Game process started! Live output is streaming to Console.",
+                    cx,
+                );
+            }
+            Err(err) => self.set_status(format!("Launch error: {err}"), cx),
+        }
+    }
+
     /// Runs GitHub Release download, SHA-256 verification, and archive extraction on a background
     /// OS thread so GPUI's UI event loop never blocks or crashes on Windows/Linux/macOS.
     pub fn start_background_download(
@@ -235,8 +301,8 @@ impl LauncherApp {
         world_to_join: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.is_downloading {
-            self.set_status("A build download is already in progress...", cx);
+        if self.is_downloading || self.is_building_native {
+            self.set_status("A build or download is already in progress...", cx);
             return;
         }
         let Some(instance) = self
@@ -251,24 +317,12 @@ impl LauncherApp {
             return;
         };
 
-        // If already installed on disk and launch_after is true, launch immediately!
+        // If already installed on disk and launch_after is true, launch (or build native mods first)!
         if launch_after
             && let Some(existing) = self.service.resolve_build_for_instance(&instance)
             && existing.binary_path.as_ref().is_some_and(|p| p.exists())
         {
-            match self
-                .service
-                .launch_instance(&instance_id, world_to_join.as_deref())
-            {
-                Ok(()) => {
-                    self.start_game_monitor(cx);
-                    self.set_status(
-                        "Game process started! Live output is streaming to Console.",
-                        cx,
-                    );
-                }
-                Err(err) => self.set_status(format!("{err}"), cx),
-            }
+            self.launch_ready_instance(instance_id, world_to_join, cx);
             return;
         }
 
@@ -323,6 +377,7 @@ impl LauncherApp {
                                             binary_path: Some(dl.binary_path.clone()),
                                             download_url: Some(dl.download_url.clone()),
                                             sha256: Some(dl.sha256.clone()),
+                                            commit: None,
                                             published_at: None,
                                         },
                                     ]);
@@ -337,24 +392,14 @@ impl LauncherApp {
                                     }
                                     let _ = app.service.save_all();
                                     app.refresh_storage_cache();
+                                    app.refresh_native_status_cache();
 
                                     if launch_after {
-                                        match app
-                                            .service
-                                            .launch_instance(&instance_id, world_to_join.as_deref())
-                                        {
-                                            Ok(()) => {
-                                                app.start_game_monitor(cx);
-                                                app.set_status(
-                                                    format!(
-                                                        "Verified (SHA-256: {short_sha}…) & launched {}!",
-                                                        dl.version
-                                                    ),
-                                                    cx,
-                                                );
-                                            }
-                                            Err(err) => app.set_status(format!("Launch error: {err}"), cx),
-                                        }
+                                        app.launch_ready_instance(
+                                            instance_id.clone(),
+                                            world_to_join.clone(),
+                                            cx,
+                                        );
                                     } else {
                                         app.set_status(
                                             format!(
@@ -380,6 +425,274 @@ impl LauncherApp {
                         let _ = this.update(cx, |app, cx| {
                             app.is_downloading = false;
                             app.set_status("Download worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_background_native_build(
+        &mut self,
+        instance_id: String,
+        launch_after: bool,
+        world_to_join: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_building_native || self.is_downloading {
+            self.set_status("A build or download is already in progress...", cx);
+            return;
+        }
+        let Some(instance) = self
+            .service
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+        else {
+            self.set_status("No instance selected.", cx);
+            return;
+        };
+        let Some(base_build) = self.service.resolve_build_for_instance(&instance) else {
+            self.set_status(
+                format!("No build available for {}. Download or import a build first.", instance.engine),
+                cx,
+            );
+            return;
+        };
+        if !base_build.binary_path.as_ref().is_some_and(|p| p.exists()) {
+            self.set_status(
+                "Download or import a base engine build first before building native mods.",
+                cx,
+            );
+            return;
+        }
+
+        enum NativeBuildMsg {
+            Step(NativeBuildStep),
+            Done(Result<NativeBuildOutcome, String>),
+        }
+
+        let cancel = NativeBuildCancellation::new();
+        self.is_building_native = true;
+        self.native_build_step = Some("Starting native mod build...".into());
+        self.native_build_cancel = Some(cancel.clone());
+        self.set_status("Compiling native Rust mods in background...", cx);
+
+        let data_root = self.service.data_root();
+        let console = std::sync::Arc::clone(&self.service.console);
+        let (tx, rx) = std::sync::mpsc::channel::<NativeBuildMsg>();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::native_mods::build_instance_native_mods(
+                &data_root,
+                &instance,
+                &base_build,
+                &NativeBuildOptions::default(),
+                &cancel,
+                &|step| {
+                    let _ = tx.send(NativeBuildMsg::Step(step));
+                },
+                &console,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(NativeBuildMsg::Done(outcome));
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut steps = Vec::new();
+                let mut done: Option<Result<NativeBuildOutcome, String>> = None;
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(NativeBuildMsg::Step(step)) => steps.push(step.display_text()),
+                        Ok(NativeBuildMsg::Done(res)) => {
+                            done = Some(res);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                let has_done = done.is_some();
+                if !steps.is_empty() || has_done || disconnected {
+                    let _ = this.update(cx, |app, cx| {
+                        if let Some(last_step) = steps.last() {
+                            app.native_build_step = Some(last_step.clone());
+                        }
+                        if let Some(result) = done {
+                            app.is_building_native = false;
+                            app.native_build_cancel = None;
+                            app.native_build_step = None;
+                            app.refresh_native_status_cache();
+                            app.refresh_storage_cache();
+                            match result {
+                                Ok(outcome) => {
+                                    if launch_after {
+                                        match app.service.launch_instance_with_options(
+                                            &instance_id,
+                                            world_to_join.as_deref(),
+                                            false,
+                                        ) {
+                                            Ok(()) => {
+                                                app.start_game_monitor(cx);
+                                                app.set_status(
+                                                    format!(
+                                                        "Built {} native mod(s) ({}) & launched!",
+                                                        outcome.built_mods.len(),
+                                                        outcome.build_key
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                app.set_status(format!("Launch error: {err}"), cx)
+                                            }
+                                        }
+                                    } else {
+                                        let verb = if outcome.reused { "Reused" } else { "Built" };
+                                        let skipped = if outcome.left_out.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(", {} skipped", outcome.left_out.len())
+                                        };
+                                        app.set_status(
+                                            format!(
+                                                "{verb} native build {} ({} mod(s){skipped})",
+                                                outcome.build_key,
+                                                outcome.built_mods.len(),
+                                            ),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    app.set_status(format!("Native build failed: {err}"), cx)
+                                }
+                            }
+                        } else if disconnected {
+                            app.is_building_native = false;
+                            app.native_build_cancel = None;
+                            app.native_build_step = None;
+                            app.set_status("Native build worker exited unexpectedly.", cx);
+                        } else {
+                            cx.notify();
+                        }
+                    });
+                }
+                if has_done || disconnected {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn cancel_native_build(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.native_build_cancel {
+            cancel.stop();
+            self.native_build_step = Some("Cancelling native mod build...".into());
+            self.set_status("Stopping native mod build...", cx);
+        }
+    }
+
+    pub fn start_background_native_check(&mut self, instance_id: String, cx: &mut Context<Self>) {
+        if self.is_checking_native || self.is_building_native {
+            self.set_status("A native check or build is already in progress...", cx);
+            return;
+        }
+        let Some(instance) = self
+            .service
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+        else {
+            self.set_status("No instance selected.", cx);
+            return;
+        };
+        let Some(base_build) = self.service.resolve_build_for_instance(&instance) else {
+            self.set_status(
+                format!("No build available for {}.", instance.engine),
+                cx,
+            );
+            return;
+        };
+
+        self.is_checking_native = true;
+        self.set_status("Checking native mod compatibility in background...", cx);
+
+        let data_root = self.service.data_root();
+        let console = std::sync::Arc::clone(&self.service.console);
+        let cancel = NativeBuildCancellation::new();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<NativeCheckReport, String>>();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::native_mods::check_instance_native_mods(
+                &data_root,
+                &instance,
+                &base_build,
+                &cancel,
+                &console,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_checking_native = false;
+                            match result {
+                                Ok(report) => {
+                                    let usable = report
+                                        .mods
+                                        .iter()
+                                        .filter(|m| {
+                                            matches!(
+                                                m.status,
+                                                launcher_core::native_mods::ModCheckVerdict::MadeFor
+                                                    | launcher_core::native_mods::ModCheckVerdict::Fits { .. }
+                                            )
+                                        })
+                                        .count();
+                                    let bad = report.mods.len().saturating_sub(usable);
+                                    let base_ver = report.base_version.clone();
+                                    app.last_native_check = Some(report);
+                                    app.set_status(
+                                        format!(
+                                            "Native check for {base_ver}: {usable} compatible, {bad} incompatible/refused."
+                                        ),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    app.set_status(format!("Compatibility check failed: {err}"), cx);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_checking_native = false;
+                            app.set_status("Compatibility check worker exited unexpectedly.", cx);
                         });
                         break;
                     }
@@ -646,6 +959,7 @@ impl LauncherApp {
                             app.is_installing_mod = false;
                             match result {
                                 Ok(installed) => {
+                                    app.last_native_check = None;
                                     app.refresh_installed_mods_cache();
                                     app.refresh_storage_cache();
                                     app.set_status(

@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod instance;
 pub mod mc_install;
 pub mod mods;
+pub mod native_mods;
 pub mod net;
 pub mod process;
 pub mod profile;

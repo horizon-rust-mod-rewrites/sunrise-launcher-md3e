@@ -77,6 +77,7 @@ impl EngineAdapter for HorizonEngine {
                 resources_dir: None,
                 download_url: Some("https://gitlab.com/horizon-rust/horizon".into()),
                 sha256: None,
+                commit: None,
                 published_at: None,
             },
             GameBuild {
@@ -91,6 +92,7 @@ impl EngineAdapter for HorizonEngine {
                 resources_dir: None,
                 download_url: Some("https://gitlab.com/horizon-rust/horizon".into()),
                 sha256: None,
+                commit: None,
                 published_at: None,
             },
         ]
@@ -256,6 +258,9 @@ impl ModProvider for HorizonModProvider {
                 sha256: None,
                 sha512: None,
                 update_available: None,
+                native_pin: None,
+                uses_mixins: false,
+                compatible_builds: Vec::new(),
             },
             ModEntry {
                 id: "horizon-minimap-rs".into(),
@@ -273,6 +278,9 @@ impl ModProvider for HorizonModProvider {
                 sha256: None,
                 sha512: None,
                 update_available: None,
+                native_pin: None,
+                uses_mixins: false,
+                compatible_builds: Vec::new(),
             },
         ]
     }

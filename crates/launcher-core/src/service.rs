@@ -5,6 +5,10 @@ use crate::console::{LogBuffer, LogLevel};
 use crate::engine::{EngineId, EngineRegistry, LaunchCommand};
 use crate::instance::{Instance, InstanceStore};
 use crate::mods::{ModEntry, ModKind, ModProvider, scan_installed, scan_installed_metadata};
+use crate::native_mods::{
+    NativeBuildCancellation, NativeBuildOptions, NativeBuildOutcome, NativeBuildStep,
+    NativeCheckReport, NativeModStatus,
+};
 use crate::net::{
     download_verified_file, extract_build_archive, fetch_engine_releases, filename_from_url,
     sanitize_path_segment, search_modrinth_packs, upload_scrubbed_log_to_mclogs,
@@ -266,6 +270,7 @@ impl LauncherService {
         let mut build = self
             .resolve_build_for_instance(&instance)
             .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", instance.engine))?;
+        let base_binary = build.binary_path.clone();
         if build.resources_dir.as_ref().is_none_or(|d| !d.is_dir()) {
             let default_prep = crate::mc_install::prepared_resources_dir(
                 &self.location.root_dir,
@@ -273,11 +278,31 @@ impl LauncherService {
                 &build.version,
             );
             if crate::mc_install::check_prepared_resources(
-                build.binary_path.as_deref(),
+                base_binary.as_deref(),
                 &default_prep,
             ) {
                 build.resources_dir = Some(default_prep);
+            } else if let Some(parent) = base_binary.as_deref().and_then(|p| p.parent()) {
+                let sibling_res = parent.join("resources");
+                let horizon_res = parent.join(".local").join("horizon-client").join("26.3");
+                if sibling_res.is_dir() {
+                    build.resources_dir = Some(sibling_res);
+                } else if horizon_res.is_dir() {
+                    build.resources_dir = Some(horizon_res);
+                }
             }
+        }
+        if let Some(native_bin) = crate::native_mods::resolve_native_binary_if_ready(
+            &self.location.root_dir,
+            &instance,
+            &build,
+        ) {
+            build.binary_path = Some(native_bin.clone());
+            self.log(
+                LogLevel::Info,
+                "native",
+                format!("Using compiled native mod binary: {}", native_bin.display()),
+            );
         }
         let profile = self
             .profiles
@@ -303,14 +328,128 @@ impl LauncherService {
         Ok(cmd)
     }
 
-    /// Ensures the engine binary is installed (downloading & verifying SHA-256 if needed),
-    /// then spawns the game client process and streams its stdout/stderr into the Console buffer.
-    pub fn launch_instance(&mut self, instance_id: &str, world: Option<&str>) -> Result<()> {
+    pub fn native_mod_status(&self, instance_id: &str) -> Result<NativeModStatus> {
+        let instance = self
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Instance not found: {instance_id}"))?;
+        let Some(build) = self.resolve_build_for_instance(&instance) else {
+            return Ok(NativeModStatus::NoNativeMods);
+        };
+        Ok(crate::native_mods::instance_native_status(
+            &self.location.root_dir,
+            &instance,
+            &build,
+        ))
+    }
+
+    pub fn check_native_mods(&self, instance_id: &str) -> Result<NativeCheckReport> {
+        let instance = self
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Instance not found: {instance_id}"))?;
+        let build = self
+            .resolve_build_for_instance(&instance)
+            .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", instance.engine))?;
+        crate::native_mods::check_instance_native_mods(
+            &self.location.root_dir,
+            &instance,
+            &build,
+            &NativeBuildCancellation::new(),
+            &self.console,
+        )
+    }
+
+    pub fn build_native_mods(
+        &mut self,
+        instance_id: &str,
+        options: NativeBuildOptions,
+        cancel: NativeBuildCancellation,
+        on_step: impl Fn(NativeBuildStep),
+    ) -> Result<NativeBuildOutcome> {
         let _ = self.ensure_instance_build_installed(instance_id)?;
+        let instance = self
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Instance not found: {instance_id}"))?;
+        let build = self
+            .resolve_build_for_instance(&instance)
+            .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", instance.engine))?;
+        crate::native_mods::build_instance_native_mods(
+            &self.location.root_dir,
+            &instance,
+            &build,
+            &options,
+            &cancel,
+            &on_step,
+            &self.console,
+        )
+    }
+
+    pub fn import_local_native_mod_into_selected(
+        &mut self,
+        source: &std::path::Path,
+    ) -> Result<ModEntry> {
+        let instance = self
+            .instances
+            .selected()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+        let imported =
+            crate::net::import_local_native_mod(source, &instance.game_dir, &instance.engine)?;
+        self.log(
+            LogLevel::Info,
+            "native",
+            format!(
+                "Imported native mod '{}' ({}) into '{}'",
+                imported.name, imported.id, instance.name
+            ),
+        );
+        Ok(imported)
+    }
+
+    /// Ensures the engine binary is installed (downloading & verifying SHA-256 if needed),
+    /// compiles native mods if enabled and pending when `build_native_if_needed` is true,
+    /// then spawns the game client process and streams its stdout/stderr into the Console buffer.
+    pub fn launch_instance_with_options(
+        &mut self,
+        instance_id: &str,
+        world: Option<&str>,
+        build_native_if_needed: bool,
+    ) -> Result<()> {
+        let _ = self.ensure_instance_build_installed(instance_id)?;
+        if build_native_if_needed
+            && matches!(
+                self.native_mod_status(instance_id),
+                Ok(NativeModStatus::NeedsBuild { .. })
+            )
+        {
+            self.build_native_mods(
+                instance_id,
+                NativeBuildOptions::default(),
+                NativeBuildCancellation::new(),
+                |_| {},
+            )?;
+        }
         let cmd = self.prepare_launch_command(instance_id, world)?;
         let proc = RunningProcess::spawn(instance_id, &cmd, Arc::clone(&self.console))?;
         self.active_game = Some(proc);
         Ok(())
+    }
+
+    /// Ensures the engine binary is installed (downloading & verifying SHA-256 if needed),
+    /// then spawns the game client process and streams its stdout/stderr into the Console buffer.
+    pub fn launch_instance(&mut self, instance_id: &str, world: Option<&str>) -> Result<()> {
+        self.launch_instance_with_options(instance_id, world, true)
     }
 
     /// Polls any active game process for exit, records play time, and logs exit status hints.
@@ -749,6 +888,7 @@ impl LauncherService {
         let mut items = Vec::new();
         for kind in [
             ModKind::NativeMod,
+            ModKind::ContentMod,
             ModKind::ResourcePack,
             ModKind::ShaderPack,
             ModKind::DataPack,
@@ -782,5 +922,257 @@ impl LauncherService {
 
     pub fn data_root(&self) -> PathBuf {
         self.location.root_dir.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{EngineAdapter, EngineCapabilities, PreparePlan};
+    use crate::instance::LaunchOptions;
+    use crate::native_mods::publish::{
+        BuiltModRecord, NativeBuildRecord, VerifiedBuildOutputs, VerifiedLibrary, publish_native_build,
+    };
+    use crate::native_mods::tool::{LibraryKind, LibraryRecord};
+    use crate::native_mods::{NativeTarget, enabled_native_mods_for_target};
+    use std::io::Write;
+
+    struct DummySunriseAdapter;
+
+    impl EngineAdapter for DummySunriseAdapter {
+        fn id(&self) -> EngineId {
+            EngineId::new("sunrise")
+        }
+        fn display_name(&self) -> &str {
+            "Dummy Sunrise"
+        }
+        fn description(&self) -> &str {
+            "Test adapter"
+        }
+        fn repository_url(&self) -> &str {
+            "https://github.com/sunrise-org/sunrise"
+        }
+        fn default_data_subdir(&self) -> &str {
+            "sunrise"
+        }
+        fn capabilities(&self) -> EngineCapabilities {
+            EngineCapabilities {
+                supports_native_rust_mods: true,
+                supports_content_mods: true,
+                supports_resource_packs: true,
+                supports_shader_packs: true,
+                supports_data_packs: true,
+                supports_dedicated_server: true,
+                supports_extras_toggle: true,
+                mod_file_extension: ".smod".into(),
+            }
+        }
+        fn available_channels(&self) -> Vec<BuildChannel> {
+            vec![BuildChannel::Dev]
+        }
+        fn default_builds(&self) -> Vec<GameBuild> {
+            vec![]
+        }
+        fn plan_prepare(
+            &self,
+            build: &GameBuild,
+            minecraft_dir: Option<&std::path::Path>,
+            data_root: &std::path::Path,
+        ) -> PreparePlan {
+            PreparePlan {
+                engine: self.id(),
+                build_version: build.version.clone(),
+                source_minecraft_dir: minecraft_dir.map(std::path::Path::to_path_buf),
+                target_assets_dir: data_root.to_path_buf(),
+                steps: vec![],
+            }
+        }
+        fn build_client_command(
+            &self,
+            instance: &Instance,
+            build: &GameBuild,
+            _profile: &LocalProfile,
+            _options: &LaunchOptions,
+            _world_to_join: Option<&str>,
+        ) -> Result<LaunchCommand> {
+            let program = build
+                .binary_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("sunrise-client"));
+            let mut args = Vec::new();
+            if let Some(res) = build.resources_dir.as_ref().filter(|p| p.is_dir()) {
+                args.push("--resources".into());
+                args.push(res.to_string_lossy().to_string());
+            }
+            Ok(LaunchCommand {
+                program,
+                args,
+                env: HashMap::new(),
+                working_dir: instance.game_dir.clone(),
+                pre_launch_command: None,
+                wrapper_command: None,
+            })
+        }
+        fn build_server_command(
+            &self,
+            server_dir: &std::path::Path,
+            _build: &GameBuild,
+            _port: u16,
+        ) -> Result<LaunchCommand> {
+            Ok(LaunchCommand {
+                program: PathBuf::from("sunrise-server"),
+                args: vec![],
+                env: HashMap::new(),
+                working_dir: server_dir.to_path_buf(),
+                pre_launch_command: None,
+                wrapper_command: None,
+            })
+        }
+    }
+
+    #[test]
+    fn prepare_launch_command_uses_published_native_binary_and_preserves_base_resources() {
+        let root = std::env::temp_dir().join(format!("sunrise-svc-native-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let base_dir = root.join("builds/sunrise/dev-2026-12-02-814d486/extracted");
+        let base_res_dir = base_dir.join("resources");
+        std::fs::create_dir_all(&base_res_dir).unwrap();
+        let base_bin = base_dir.join("sunrise-client");
+        std::fs::write(&base_bin, b"base-bin").unwrap();
+
+        let commit = "814d486a73389a36d02a4e5b1e04e43edd13a439";
+        let inst = Instance::new("Native Svc", "Default", EngineId::new("sunrise"), &root);
+        let smod_path = inst
+            .game_dir
+            .join(ModKind::NativeMod.folder_name(&inst.engine))
+            .join("demo.smod");
+        std::fs::create_dir_all(smod_path.parent().unwrap()).unwrap();
+        {
+            let f = std::fs::File::create(&smod_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("sunrise-mod.toml", opts).unwrap();
+            zw.write_all(
+                format!(
+                    "id = 'demo'\nname = 'Demo'\nversion = '1.0.0'\n[native]\ngame = '26.3'\nsunrise = '{commit}'\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            zw.start_file("Cargo.toml", opts).unwrap();
+            zw.write_all(b"[package]\nname = 'demo'\nversion = '1.0.0'\n").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let bundles =
+            enabled_native_mods_for_target(&inst.game_dir, &inst.engine, NativeTarget::Client);
+        let digest = bundles[0].content_digest.clone();
+        let src_bin = root.join("src-native-bin");
+        let src_lib = root.join("libdemo.so");
+        std::fs::write(&src_bin, b"native-bin").unwrap();
+        std::fs::write(&src_lib, b"so").unwrap();
+        let verified = VerifiedBuildOutputs {
+            binary: src_bin.clone(),
+            binary_sha256: crate::security::sha256_file(&src_bin).unwrap(),
+            libraries: vec![VerifiedLibrary {
+                file_name: "libdemo.so".into(),
+                source: src_lib.clone(),
+                sha256: crate::security::sha256_file(&src_lib).unwrap(),
+            }],
+            packages: vec![],
+        };
+        let rec = NativeBuildRecord {
+            build_key: "native-1122334455667788".into(),
+            engine: "sunrise".into(),
+            base: "dev-2026-12-02-814d486".into(),
+            commit: commit.into(),
+            rust: "1.99.1".into(),
+            rust_target: "x86_64-unknown-linux-gnu".into(),
+            route: "prebuilt-api".into(),
+            target: "client".into(),
+            mixins: "e".repeat(40),
+            libraries: vec![LibraryRecord {
+                file: "libdemo.so".into(),
+                sha256: verified.libraries[0].sha256.clone(),
+                kind: LibraryKind::Mod,
+                mod_id: "demo".into(),
+                identity: "id".into(),
+            }],
+            mods: vec![BuiltModRecord {
+                id: "demo".into(),
+                version: "1.0.0".into(),
+                sha256: digest.clone(),
+                internals: serde_json::json!([]),
+            }],
+            left_out: vec![],
+            requested_digests: std::collections::BTreeMap::from([("demo".into(), digest)]),
+            built_at: Utc::now(),
+            secs: 1,
+        };
+        let pub_dir = root.join("builds/sunrise/native-1122334455667788");
+        let published_bin = publish_native_build(
+            &pub_dir,
+            None,
+            &inst.engine,
+            NativeTarget::Client,
+            &verified,
+            &bundles,
+            &rec,
+        )
+        .unwrap();
+
+        let base_build = GameBuild {
+            id: "sunrise:dev-2026-12-02-814d486".into(),
+            engine: EngineId::new("sunrise"),
+            version: "dev-2026-12-02-814d486".into(),
+            channel: BuildChannel::Dev,
+            installed: true,
+            prepared: false,
+            extras_enabled: true,
+            binary_path: Some(base_bin),
+            resources_dir: None,
+            download_url: None,
+            sha256: None,
+            commit: Some(commit.into()),
+            published_at: None,
+        };
+
+        let mut engines = EngineRegistry::new();
+        engines.register(Arc::new(DummySunriseAdapter));
+        let profile = LocalProfile::new("Player");
+        let mut service = LauncherService {
+            location: DataLocation {
+                root_dir: root.clone(),
+            },
+            engines,
+            mod_providers: vec![],
+            settings: LauncherSettings::default(),
+            profiles: ProfileStore {
+                active_profile_id: Some(profile.id.clone()),
+                profiles: vec![profile],
+            },
+            instances: InstanceStore {
+                selected_instance_id: Some(inst.id.clone()),
+                instances: vec![inst.clone()],
+            },
+            builds: BuildCatalog {
+                builds: vec![base_build],
+            },
+            servers: ServerStore::default(),
+            console: Arc::new(Mutex::new(LogBuffer::new())),
+            active_game: None,
+            active_servers: HashMap::new(),
+        };
+
+        let cmd = service.prepare_launch_command(&inst.id, None).unwrap();
+        assert_eq!(cmd.program, published_bin);
+        let res_idx = cmd.args.iter().position(|a| a == "--resources").unwrap();
+        assert_eq!(
+            PathBuf::from(&cmd.args[res_idx + 1]),
+            base_res_dir
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

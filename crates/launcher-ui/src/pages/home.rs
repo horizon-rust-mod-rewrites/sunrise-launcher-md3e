@@ -4,6 +4,7 @@ use crate::app::{LauncherApp, Route};
 use gpui::{prelude::*, *};
 use gpui_kit_material::prelude::*;
 use launcher_core::builds::BuildChannel;
+use launcher_core::native_mods::NativeModStatus;
 use launcher_core::shortcut::create_desktop_shortcut;
 
 pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElement {
@@ -55,16 +56,34 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
     let supports_extras = engine_adapter
         .as_ref()
         .is_some_and(|e| e.capabilities().supports_extras_toggle);
+    let supports_native = engine_adapter
+        .as_ref()
+        .is_some_and(|e| e.capabilities().supports_native_rust_mods);
     let engine_desc = engine_adapter
         .map(|e| format!("{} — {}", e.display_name(), e.description()))
         .unwrap_or_else(|| format!("Engine: {engine_id}"));
+
+    let (native_chip_label, native_chip_kind, native_needs_build) = match &app.cached_native_status {
+        NativeModStatus::NoNativeMods => ("Native Mods: None".to_string(), StatusKind::Neutral, false),
+        NativeModStatus::UpToDate { built_mod_ids, .. } => (
+            format!("Native Mods: {} Ready", built_mod_ids.len()),
+            StatusKind::Success,
+            false,
+        ),
+        NativeModStatus::NeedsBuild { enabled_mods, .. } => (
+            format!("Native Mods: {} Pending Build", enabled_mods.len()),
+            StatusKind::Warning,
+            true,
+        ),
+    };
 
     let play_label = if is_running {
         app.tr("Stop Game")
     } else {
         app.tr("Play")
     };
-    let play_disabled = inst_id.is_empty() || (!is_running && app.is_downloading);
+    let play_disabled =
+        inst_id.is_empty() || (!is_running && (app.is_downloading || app.is_building_native));
 
     div()
         .flex()
@@ -92,6 +111,13 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 if resources_prepared { "Resources: Prepared" } else { "Resources: Not Prepared" },
                                 if resources_prepared { StatusKind::Success } else { StatusKind::Neutral },
                             ))
+                            .when(supports_native, |el| {
+                                el.child(status_fact_chip(
+                                    "home-chip-native",
+                                    native_chip_label.clone(),
+                                    native_chip_kind,
+                                ))
+                            })
                             .child(status_fact_chip(
                                 "home-chip-mc",
                                 mc_install_label,
@@ -101,6 +127,16 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .child(status_fact_chip("home-chip-offline", "Offline Mode (No Microsoft Login)", StatusKind::Neutral)),
                     )
                     .child(supporting_info("home-active-profile", format!("Active Local Profile: {player_label}")))
+                    .when(app.is_building_native, |el| {
+                        el.child(notice_banner(
+                            "home-native-progress",
+                            NoticeKind::Info,
+                            app.native_build_step
+                                .as_deref()
+                                .unwrap_or("Building native mods...")
+                                .to_string(),
+                        ))
+                    })
                     .child(
                         div()
                             .flex()
@@ -128,6 +164,35 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     }))
                                     .child(play_label),
                             )
+                            .when(app.is_building_native, |el| {
+                                el.child(
+                                    MaterialButton::new("hero-cancel-native-btn")
+                                        .variant(ButtonVariant::Outlined)
+                                        .button_size(ButtonSize::Large)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_native_build(cx);
+                                        }))
+                                        .child("Cancel Build"),
+                                )
+                            })
+                            .when(!app.is_building_native && supports_native && native_needs_build, |el| {
+                                let inst_for_build = inst_id.clone();
+                                el.child(
+                                    MaterialButton::new("hero-build-native-btn")
+                                        .variant(ButtonVariant::Tonal)
+                                        .button_size(ButtonSize::Large)
+                                        .disabled(inst_id.is_empty() || app.is_downloading)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_background_native_build(
+                                                inst_for_build.clone(),
+                                                false,
+                                                None,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Build Native Mods"),
+                                )
+                            })
                             .child(
                                 MaterialButton::new("hero-refresh-releases-btn")
                                     .variant(ButtonVariant::Tonal)
@@ -213,6 +278,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                             i.pinned_version = None;
                                             let _ = this.service.save_all();
                                         }
+                                        this.refresh_native_status_cache();
+                                        this.last_native_check = None;
                                         cx.notify();
                                     })),
                             )
@@ -225,6 +292,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                             i.pinned_version = None;
                                             let _ = this.service.save_all();
                                         }
+                                        this.refresh_native_status_cache();
+                                        this.last_native_check = None;
                                         cx.notify();
                                     })),
                             )
@@ -237,6 +306,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                             i.pinned_version = None;
                                             let _ = this.service.save_all();
                                         }
+                                        this.refresh_native_status_cache();
+                                        this.last_native_check = None;
                                         cx.notify();
                                     })),
                             ),

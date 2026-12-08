@@ -148,11 +148,12 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                         app.service.data_root().display()
                     )))
                     .child(supporting_info("set-storage-summary", format!(
-                        "Total: {} (Builds: {}, Instances: {}, Servers: {}, Caches: {})",
+                        "Total: {} (Builds: {}, Instances: {}, Servers: {}, Native: {}, Caches: {})",
                         format_bytes(report.total_bytes()),
                         format_bytes(report.builds_bytes),
                         format_bytes(report.instances_bytes),
                         format_bytes(report.servers_bytes),
+                        format_bytes(report.native_bytes),
                         format_bytes(report.caches_bytes),
                     )))
                     .child(
@@ -177,6 +178,24 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                         }
                                     }))
                                     .child("Clear Cached Downloads"),
+                            )
+                            .child(
+                                MaterialButton::new("clear-native-cache-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match StorageReport::clear_native_caches(&this.service.data_root()) {
+                                            Ok(freed) => {
+                                                this.refresh_storage_cache();
+                                                this.refresh_native_status_cache();
+                                                this.set_status(
+                                                    format!("Cleared native build cache: freed {}", format_bytes(freed)),
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => this.set_status(format!("Native cache clear failed: {e}"), cx),
+                                        }
+                                    }))
+                                    .child("Clear Native Build Cache"),
                             )
                             .child(
                                 MaterialButton::new("open-data-dir-btn")

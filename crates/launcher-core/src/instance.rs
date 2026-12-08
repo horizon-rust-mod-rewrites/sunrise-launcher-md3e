@@ -213,7 +213,11 @@ impl InstanceStore {
             "resourcepacks",
             "shaderpacks",
             "sunrise-mods",
+            "sunrise-native-mods",
+            "sunrise-mods.txt",
             "horizon-mods",
+            "horizon-native-mods",
+            "horizon-mods.txt",
             "saves",
         ];
 

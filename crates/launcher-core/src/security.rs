@@ -30,6 +30,7 @@ pub const ALLOWED_HOSTS: &[&str] = &[
     "libraries.minecraft.net",
     "gitlab.com",
     "dl.playhorizon.dev",
+    "static.rust-lang.org",
 ];
 
 /// Verifies that a URL uses HTTPS, has no embedded credentials, is not a raw IPv4/IPv6 address,
@@ -333,6 +334,7 @@ mod tests {
         assert!(verify_safe_url("https://github.com/sunrise-org/sunrise").is_ok());
         assert!(verify_safe_url("https://api.modrinth.com/v2/search?query=shaders").is_ok());
         assert!(verify_safe_url("https://www.virustotal.com/gui/file/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").is_ok());
+        assert!(verify_safe_url("https://static.rust-lang.org/dist/channel-rust-1.99.1.toml").is_ok());
     }
 
     #[test]

@@ -7,6 +7,10 @@ use engine_sunrise::{SunriseEngine, SunriseModProvider};
 use launcher_core::engine::{EngineId, EngineRegistry};
 use launcher_core::instance::Instance;
 use launcher_core::mods::ModKind;
+use launcher_core::native_mods::{
+    ModCheckVerdict, NativeBuildCancellation, NativeBuildOptions, NativeModStatus,
+    build_server_native_mods,
+};
 use launcher_core::security::{
     open_safe_url_in_browser, sha256_file, verify_safe_url, verify_sha256, virustotal_file_url,
 };
@@ -38,6 +42,9 @@ enum Commands {
         /// Actually spawn the game binary instead of printing the command
         #[arg(long)]
         run: bool,
+        /// Skip automatic native Rust mod compilation before launching
+        #[arg(long)]
+        no_build_native: bool,
     },
     /// Fetch live GitHub Releases for an engine over verified HTTPS
     RefreshReleases {
@@ -83,6 +90,11 @@ enum Commands {
         #[arg(long)]
         toggle: Option<PathBuf>,
     },
+    /// Compile, check compatibility, import, and manage native Rust mods
+    Native {
+        #[command(subcommand)]
+        action: NativeAction,
+    },
     /// Detect real Minecraft installations on this system
     DetectMc,
     /// Prepare Sunrise/Horizon engine resources from a real Minecraft installation
@@ -126,6 +138,44 @@ enum Commands {
     },
     /// Download the latest launcher release, replace this executable, and exit
     UpdateLauncher,
+}
+
+#[derive(Subcommand)]
+enum NativeAction {
+    /// Inspect native Rust mod compilation status for an instance
+    Status {
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Run native-check compatibility verification without compiling
+    Check {
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Compile enabled native Rust mods (client build, or headless server bundle via --server-out)
+    Build {
+        #[arg(long)]
+        instance: Option<String>,
+        /// Fail if any enabled mod is incompatible instead of skipping it
+        #[arg(long)]
+        strict: bool,
+        /// Force compiling mixins from source instead of prebuilt binary blobs
+        #[arg(long)]
+        mixins_from_source: bool,
+        /// Compile mods from an explicit directory instead of the instance's native mods folder
+        #[arg(long)]
+        mods_dir: Option<PathBuf>,
+        /// Build and export a standalone native-modded dedicated server to this new directory
+        #[arg(long)]
+        server_out: Option<PathBuf>,
+    },
+    /// Validate and import a local .smod/.hmod archive or project folder into the selected instance
+    Import { path: PathBuf },
+    /// Clear native build staging/work dirs (or all native toolchains/SDKs with --all)
+    ClearCache {
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -206,12 +256,17 @@ fn main() -> Result<()> {
             instance,
             world,
             run,
+            no_build_native,
         } => {
             let target_id = instance
                 .or_else(|| service.selected_instance().map(|i| i.id.clone()))
                 .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
             if run {
-                service.launch_instance(&target_id, world.as_deref())?;
+                service.launch_instance_with_options(
+                    &target_id,
+                    world.as_deref(),
+                    !no_build_native,
+                )?;
                 println!("Launched instance '{target_id}'. Waiting for exit...");
                 let mut printed_lines = 0usize;
                 loop {
@@ -257,6 +312,21 @@ fn main() -> Result<()> {
                 println!("Args:    {}", cmd.args.join(" "));
                 if let Some(wrapper) = cmd.wrapper_command {
                     println!("Wrapper: {wrapper}");
+                }
+                match service.native_mod_status(&target_id) {
+                    Ok(NativeModStatus::NoNativeMods) => println!("Native:  No enabled native mods"),
+                    Ok(NativeModStatus::UpToDate {
+                        build_key,
+                        built_mod_ids,
+                        ..
+                    }) => println!(
+                        "Native:  Ready ({build_key}, mods: {})",
+                        built_mod_ids.join(", ")
+                    ),
+                    Ok(NativeModStatus::NeedsBuild { reason, .. }) => {
+                        println!("Native:  Needs build ({reason})")
+                    }
+                    Err(e) => println!("Native:  Unavailable ({e})"),
                 }
             }
         }
@@ -381,7 +451,15 @@ fn main() -> Result<()> {
                 launcher_core::mods::remove_installed_mod(&path)?;
                 println!("Removed {}", path.display());
             } else if let Some(path) = toggle {
-                let new_path = launcher_core::mods::toggle_installed_mod(&path)?;
+                let new_path = if let Some(inst) = service.selected_instance() {
+                    launcher_core::mods::toggle_installed_mod_for_instance(
+                        &path,
+                        &inst.game_dir,
+                        &inst.engine,
+                    )?
+                } else {
+                    launcher_core::mods::toggle_installed_mod(&path)?
+                };
                 println!("Toggled -> {}", new_path.display());
             } else {
                 let engine_id = EngineId::new(engine);
@@ -431,6 +509,153 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Native { action } => match action {
+            NativeAction::Status { instance } => {
+                let target_id = instance
+                    .or_else(|| service.selected_instance().map(|i| i.id.clone()))
+                    .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+                match service.native_mod_status(&target_id)? {
+                    NativeModStatus::NoNativeMods => {
+                        println!("No enabled native Rust mods for instance '{target_id}'.");
+                    }
+                    NativeModStatus::UpToDate {
+                        base_version,
+                        build_key,
+                        binary_path,
+                        built_mod_ids,
+                        left_out,
+                    } => {
+                        println!("Status:   Up to date ({build_key})");
+                        println!("Base:     {base_version}");
+                        println!("Binary:   {}", binary_path.display());
+                        println!("Compiled: {}", built_mod_ids.join(", "));
+                        for m in left_out {
+                            println!("Left out: {} ({}) — {}", m.id, m.version, m.reason);
+                        }
+                    }
+                    NativeModStatus::NeedsBuild {
+                        base_version,
+                        enabled_mods,
+                        reason,
+                    } => {
+                        println!("Status: Needs build");
+                        println!("Base:   {base_version}");
+                        println!("Mods:   {}", enabled_mods.join(", "));
+                        println!("Reason: {reason}");
+                    }
+                }
+            }
+            NativeAction::Check { instance } => {
+                let target_id = instance
+                    .or_else(|| service.selected_instance().map(|i| i.id.clone()))
+                    .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+                let report = service.check_native_mods(&target_id)?;
+                println!(
+                    "Base: {} (commit {}) • Route: {}",
+                    report.base_version,
+                    report.commit,
+                    report
+                        .route
+                        .map(|r| r.as_str().to_string())
+                        .unwrap_or_else(|| "none".into())
+                );
+                for m in &report.mods {
+                    let verdict = match &m.status {
+                        ModCheckVerdict::MadeFor => "MADE_FOR".into(),
+                        ModCheckVerdict::Fits { made_for } => format!("FITS (built for {made_for})"),
+                        ModCheckVerdict::Incompatible { reason } => format!("INCOMPATIBLE: {reason}"),
+                        ModCheckVerdict::Refused { reason } => format!("REFUSED: {reason}"),
+                    };
+                    println!("  {} v{} ({}) -> {}", m.name, m.version, m.id, verdict);
+                }
+            }
+            NativeAction::Build {
+                instance,
+                strict,
+                mixins_from_source,
+                mods_dir,
+                server_out,
+            } => {
+                let target_id = instance
+                    .or_else(|| service.selected_instance().map(|i| i.id.clone()))
+                    .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+                let options = NativeBuildOptions {
+                    skip_incompatible: !strict,
+                    mixins_from_source,
+                    override_mods_dir: mods_dir.clone(),
+                };
+                if let Some(out_dir) = server_out {
+                    let _ = service.ensure_instance_build_installed(&target_id)?;
+                    let inst = service
+                        .instances
+                        .instances
+                        .iter()
+                        .find(|i| i.id == target_id)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("Instance not found: {target_id}"))?;
+                    let base_build = service
+                        .resolve_build_for_instance(&inst)
+                        .ok_or_else(|| anyhow::anyhow!("No base build resolved for {}", inst.engine))?;
+                    let mods_folder = mods_dir.unwrap_or_else(|| {
+                        inst.game_dir.join(ModKind::NativeMod.folder_name(&inst.engine))
+                    });
+                    let cancel = NativeBuildCancellation::new();
+                    let srv_bin = build_server_native_mods(
+                        &service.data_root(),
+                        &inst.engine,
+                        &base_build,
+                        &mods_folder,
+                        &out_dir,
+                        &options,
+                        &cancel,
+                        &|step| println!("[native] {}", step.display_text()),
+                        &service.console,
+                    )?;
+                    println!("Exported native-modded server binary -> {}", srv_bin.display());
+                } else {
+                    let cancel = NativeBuildCancellation::new();
+                    let outcome = service.build_native_mods(
+                        &target_id,
+                        options,
+                        cancel,
+                        |step| println!("[native] {}", step.display_text()),
+                    )?;
+                    println!(
+                        "{}: {} -> {}",
+                        if outcome.reused { "Reused" } else { "Built" },
+                        outcome.build_key,
+                        outcome.binary_path.display()
+                    );
+                    println!("Compiled mods: {}", outcome.built_mods.join(", "));
+                    for m in outcome.left_out {
+                        println!("Skipped: {} ({}) — {}", m.id, m.version, m.reason);
+                    }
+                }
+            }
+            NativeAction::Import { path } => {
+                let entry = service.import_local_native_mod_into_selected(&path)?;
+                println!(
+                    "Imported '{}' ({}) v{} -> {} (SHA-256: {})",
+                    entry.name,
+                    entry.id,
+                    entry.version,
+                    entry
+                        .installed_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    entry.sha256.unwrap_or_else(|| "dir".into())
+                );
+            }
+            NativeAction::ClearCache { all } => {
+                let freed = if all {
+                    StorageReport::clear_all_native_data(&service.data_root())?
+                } else {
+                    StorageReport::clear_native_caches(&service.data_root())?
+                };
+                println!("Cleared native cache: freed {}", format_bytes(freed));
+            }
+        },
         Commands::DetectMc => {
             let installs = service.detect_minecraft_installations();
             if installs.is_empty() {
@@ -577,6 +802,7 @@ fn main() -> Result<()> {
             println!("Builds:    {}", format_bytes(report.builds_bytes));
             println!("Instances: {}", format_bytes(report.instances_bytes));
             println!("Servers:   {}", format_bytes(report.servers_bytes));
+            println!("Native:    {}", format_bytes(report.native_bytes));
             println!("Caches:    {}", format_bytes(report.caches_bytes));
         }
         Commands::UpdateLauncher => {

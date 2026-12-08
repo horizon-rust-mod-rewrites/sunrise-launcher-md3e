@@ -41,6 +41,8 @@ pub struct GameBuild {
     pub resources_dir: Option<PathBuf>,
     pub download_url: Option<String>,
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub commit: Option<String>,
     pub published_at: Option<DateTime<Utc>>,
 }
 
@@ -89,6 +91,9 @@ impl BuildCatalog {
                 }
                 if b.sha256.is_some() && (existing.sha256.is_none() || b.installed) {
                     existing.sha256 = b.sha256;
+                }
+                if b.commit.is_some() {
+                    existing.commit = b.commit;
                 }
                 if b.published_at.is_some() {
                     existing.published_at = b.published_at;
@@ -156,6 +161,7 @@ impl BuildCatalog {
             resources_dir: None,
             download_url: None,
             sha256: Some(digest),
+            commit: None,
             published_at: Some(Utc::now()),
         };
         self.builds.retain(|b| b.id != id);
@@ -190,6 +196,7 @@ mod tests {
             resources_dir: None,
             download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
             sha256: None,
+            commit: None,
             published_at: None,
         };
         let real_nightly = GameBuild {
@@ -204,6 +211,7 @@ mod tests {
             resources_dir: None,
             download_url: Some("https://github.com/sunrise-org/sunrise/releases/download/nightly/sunrise-linux-x86_64.tar.gz".into()),
             sha256: None,
+            commit: None,
             published_at: None,
         };
         let mut catalog = BuildCatalog {
@@ -231,6 +239,7 @@ mod tests {
             resources_dir: None,
             download_url: Some("https://github.com/sunrise-org/sunrise/releases/download/v1.4.1/sunrise-linux-x86_64.tar.gz".into()),
             sha256: Some("abc".into()),
+            commit: None,
             published_at: None,
         };
         catalog.upsert_builds(vec![installed_stable]);
