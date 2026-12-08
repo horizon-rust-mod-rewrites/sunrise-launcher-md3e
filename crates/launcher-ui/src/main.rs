@@ -72,8 +72,8 @@ fn main() {
                 ..Default::default()
             };
 
-            gpui_kit::open_window(options, cx, |_, cx| {
-                cx.new(|_| LauncherApp::new(service))
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| LauncherApp::new(service, window, cx))
             })
             .detach_and_log_err(cx);
         });

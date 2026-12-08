@@ -220,6 +220,7 @@ pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<
             prepared: false,
             extras_enabled: engine.as_str() == "sunrise",
             binary_path: None,
+            resources_dir: None,
             download_url: Some(asset.browser_download_url.clone()),
             sha256,
             published_at: rel.published_at,
@@ -439,6 +440,175 @@ pub fn search_modrinth_packs(query: &str, kind: ModKind, engine: &EngineId) -> R
             }
         })
         .collect())
+}
+
+#[derive(Deserialize)]
+struct ModrinthVersion {
+    version_number: String,
+    files: Vec<ModrinthVersionFile>,
+}
+
+#[derive(Deserialize)]
+struct ModrinthVersionFile {
+    url: String,
+    filename: String,
+    primary: bool,
+    hashes: ModrinthHashes,
+}
+
+#[derive(Deserialize)]
+struct ModrinthHashes {
+    sha256: Option<String>,
+    sha512: Option<String>,
+}
+
+/// Resolves the direct downloadable file URL and SHA-256/SHA-512 hashes for a Modrinth project.
+#[allow(clippy::type_complexity)]
+pub fn resolve_modrinth_download(project_id: &str) -> Result<(String, String, Option<String>, Option<String>, String)> {
+    let clean_id = sanitize_path_segment(project_id);
+    let url = format!("https://api.modrinth.com/v2/project/{clean_id}/version");
+    let resp = safe_get(&url, None, 30)?;
+    let versions: Vec<ModrinthVersion> = resp.into_json()?;
+    let ver = versions
+        .into_iter()
+        .find(|v| !v.files.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("No downloadable files found on Modrinth for '{project_id}'"))?;
+    let file = ver
+        .files
+        .iter()
+        .find(|f| f.primary)
+        .or_else(|| ver.files.first())
+        .ok_or_else(|| anyhow::anyhow!("No files in Modrinth version '{}'", ver.version_number))?;
+    Ok((
+        file.url.clone(),
+        sanitize_path_segment(&file.filename),
+        file.hashes.sha256.clone(),
+        file.hashes.sha512.clone(),
+        ver.version_number,
+    ))
+}
+
+/// Fetches the live Sunrise Mod Registry from `https://sunrise-org.github.io/sunrise-mods/index.json`.
+pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
+    let url = "https://sunrise-org.github.io/sunrise-mods/index.json";
+    let resp = safe_get(url, None, 20)?;
+    let val: serde_json::Value = resp.into_json()?;
+    let items = val
+        .get("mods")
+        .or_else(|| val.get("projects"))
+        .or_else(|| val.get("entries"))
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for item in items {
+        let id = item["id"]
+            .as_str()
+            .or_else(|| item["slug"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = item["name"]
+            .as_str()
+            .or_else(|| item["title"].as_str())
+            .unwrap_or(&id)
+            .to_string();
+        if id.is_empty() && name.is_empty() {
+            continue;
+        }
+        let kind_str = item["kind"]
+            .as_str()
+            .or_else(|| item["type"].as_str())
+            .unwrap_or("content");
+        let kind = match kind_str.to_ascii_lowercase().as_str() {
+            "native" | "native_mod" => ModKind::NativeMod,
+            "resourcepack" | "resource_pack" => ModKind::ResourcePack,
+            "shader" | "shaderpack" | "shader_pack" => ModKind::ShaderPack,
+            "datapack" | "data_pack" => ModKind::DataPack,
+            _ => ModKind::ContentMod,
+        };
+        let download_url = item["download_url"]
+            .as_str()
+            .or_else(|| item["url"].as_str())
+            .filter(|u| verify_safe_url(u).is_ok())
+            .map(str::to_string);
+        out.push(ModEntry {
+            id: if id.is_empty() { sanitize_path_segment(&name) } else { id },
+            name,
+            summary: item["summary"]
+                .as_str()
+                .or_else(|| item["description"].as_str())
+                .unwrap_or("Sunrise mod registry entry")
+                .to_string(),
+            version: item["version"].as_str().unwrap_or("latest").to_string(),
+            author: item["author"].as_str().unwrap_or("sunrise-community").to_string(),
+            kind,
+            source: "Sunrise Registry".into(),
+            compatible_engines: vec![engine.clone()],
+            enabled: false,
+            installed_path: None,
+            download_url,
+            sha256: item["sha256"].as_str().map(str::to_string),
+            sha512: item["sha512"].as_str().map(str::to_string),
+            update_available: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Downloads and installs a [`ModEntry`] into `<instance_game_dir>/<kind_folder>/`,
+/// verifying SHA-256 / SHA-512 checksums when available.
+pub fn install_mod_entry(
+    entry: &ModEntry,
+    instance_game_dir: &Path,
+    engine: &EngineId,
+) -> Result<ModEntry> {
+    let dest_dir = instance_game_dir.join(entry.kind.folder_name(engine));
+    std::fs::create_dir_all(&dest_dir)?;
+
+    let (dl_url, filename, exp256, exp512, resolved_ver) = if entry.source == "Modrinth"
+        && entry
+            .download_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://modrinth.com/"))
+    {
+        resolve_modrinth_download(&entry.id)?
+    } else {
+        let url = entry.download_url.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("Mod '{}' has no downloadable URL", entry.name)
+        })?;
+        let fname = filename_from_url(url);
+        if !fname.contains('.') {
+            bail!(
+                "Entry '{}' points to a project page ({url}) rather than a direct mod archive",
+                entry.name
+            );
+        }
+        (
+            url.to_string(),
+            fname,
+            entry.sha256.clone(),
+            entry.sha512.clone(),
+            entry.version.clone(),
+        )
+    };
+
+    let dest_path = dest_dir.join(&filename);
+    let sha256 = download_verified_file(
+        &dl_url,
+        &dest_path,
+        exp256.as_deref(),
+        exp512.as_deref(),
+    )?;
+
+    let mut installed = entry.clone();
+    installed.version = resolved_ver;
+    installed.enabled = true;
+    installed.installed_path = Some(dest_path);
+    installed.sha256 = Some(sha256);
+    installed.sha512 = exp512;
+    Ok(installed)
 }
 
 /// Downloads a file from a verified safe HTTPS URL into a temporary `.part` file, validates

@@ -19,11 +19,26 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .cloned()
         .collect();
 
-    let selected_linux_tools = app
-        .service
-        .selected_instance()
+    let selected_instance = app.service.selected_instance().cloned();
+    let selected_linux_tools = selected_instance
+        .as_ref()
         .map(|i| i.launch_options.linux_tools.clone())
         .unwrap_or_default();
+    let selected_engine = selected_instance
+        .as_ref()
+        .map(|i| i.engine.clone())
+        .unwrap_or_else(|| EngineId::new("sunrise"));
+    let selected_pinned = selected_instance
+        .as_ref()
+        .and_then(|i| i.pinned_version.clone());
+    let engine_builds: Vec<_> = app
+        .service
+        .builds
+        .builds
+        .iter()
+        .filter(|b| b.engine == selected_engine)
+        .cloned()
+        .collect();
 
     div()
         .flex()
@@ -71,14 +86,29 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
+                        .items_center()
                         .gap(rem(0.5))
+                        .child(
+                            div().w(px(210.0)).child(
+                                TextField::new("inst-name-field", &app.instance_name_input)
+                                    .variant(TextFieldVariant::Outlined)
+                                    .placeholder("Custom instance name..."),
+                            ),
+                        )
                         .child(
                             MaterialButton::new("new-sunrise-inst")
                                 .variant(ButtonVariant::Filled)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let count = this.service.instances.instances.len() + 1;
+                                    let custom = this.instance_name_input.read(cx).value().trim().to_string();
+                                    let name = if custom.is_empty() {
+                                        format!("Sunrise Instance {count}")
+                                    } else {
+                                        custom
+                                    };
                                     let inst = Instance::new(
-                                        format!("Sunrise Instance {count}"),
+                                        name,
                                         "Default",
                                         EngineId::new("sunrise"),
                                         &this.service.data_root(),
@@ -98,8 +128,14 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 .variant(ButtonVariant::Tonal)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let count = this.service.instances.instances.len() + 1;
+                                    let custom = this.instance_name_input.read(cx).value().trim().to_string();
+                                    let name = if custom.is_empty() {
+                                        format!("Horizon Rust {count}")
+                                    } else {
+                                        custom
+                                    };
                                     let inst = Instance::new(
-                                        format!("Horizon Rust {count}"),
+                                        name,
                                         "Horizon",
                                         EngineId::new("horizon"),
                                         &this.service.data_root(),
@@ -138,6 +174,214 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             cx.notify();
                         }))
                 }),
+            ),
+        )
+        .child(
+            MaterialCard::new("inst-actions-card", CardVariant::Outlined).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(0.75))
+                    .p(rem(1.0))
+                    .child(section_title("inst-actions-title", "Selected Instance Actions & Import"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(rem(0.5))
+                            .child(
+                                MaterialButton::new("inst-rename-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .disabled(selected_instance.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let new_name = this.instance_name_input.read(cx).value().trim().to_string();
+                                        if let Some(id) = this.service.instances.selected_instance_id.clone() {
+                                            match this.service.instance_rename(&id, &new_name) {
+                                                Ok(()) => this.set_status(format!("Renamed instance to '{new_name}'"), cx),
+                                                Err(e) => this.set_status(format!("Rename failed: {e}"), cx),
+                                            }
+                                        }
+                                    }))
+                                    .child("Rename"),
+                            )
+                            .child(
+                                MaterialButton::new("inst-dup-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .disabled(selected_instance.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(src) = this.service.selected_instance().cloned() {
+                                            let dup = Instance::new(
+                                                format!("{} (Copy)", src.name),
+                                                src.group.clone(),
+                                                src.engine.clone(),
+                                                &this.service.data_root(),
+                                            );
+                                            let _ = std::fs::create_dir_all(&dup.game_dir);
+                                            this.service.instances.selected_instance_id = Some(dup.id.clone());
+                                            this.service.instances.instances.push(dup);
+                                            let _ = this.service.save_all();
+                                            this.set_status("Duplicated selected instance.", cx);
+                                        }
+                                    }))
+                                    .child("Duplicate"),
+                            )
+                            .child(
+                                MaterialButton::new("inst-export-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .disabled(selected_instance.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(inst) = this.service.selected_instance().cloned() {
+                                            let out = this.service.data_root().join(format!("{}.zip", inst.id));
+                                            match this.service.instances.export_instance(&inst.id, &out) {
+                                                Ok(n) => this.set_status(format!("Exported {n} file(s) to {}", out.display()), cx),
+                                                Err(e) => this.set_status(format!("Export failed: {e}"), cx),
+                                            }
+                                        }
+                                    }))
+                                    .child("Export .zip"),
+                            )
+                            .child(
+                                MaterialButton::new("inst-open-dir-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .disabled(selected_instance.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(inst) = this.service.selected_instance().cloned() {
+                                            let _ = std::fs::create_dir_all(&inst.game_dir);
+                                            match launcher_core::storage::open_path_in_file_manager(&inst.game_dir) {
+                                                Ok(()) => this.set_status(format!("Opened {}", inst.game_dir.display()), cx),
+                                                Err(e) => this.set_status(format!("Open folder failed: {e}"), cx),
+                                            }
+                                        }
+                                    }))
+                                    .child("Open Folder"),
+                            )
+                            .child(
+                                MaterialButton::new("inst-import-mc-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .disabled(selected_instance.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let custom = this.mc_dir_input.read(cx).value().trim().to_string();
+                                        let source = if !custom.is_empty() {
+                                            Some(std::path::PathBuf::from(custom))
+                                        } else {
+                                            this.service.settings.minecraft_install_dir.clone().or_else(|| {
+                                                this.detected_mc_installs.first().map(|m| m.root_dir.clone())
+                                            })
+                                        };
+                                        match source {
+                                            Some(dir) => match this.service.import_minecraft_into_selected(&dir) {
+                                                Ok(n) => {
+                                                    this.refresh_worlds_cache();
+                                                    this.refresh_installed_mods_cache();
+                                                    this.set_status(format!("Imported {n} file(s) from {}", dir.display()), cx);
+                                                }
+                                                Err(e) => this.set_status(format!("Import failed: {e}"), cx),
+                                            },
+                                            None => this.set_status("No Minecraft folder detected or configured.", cx),
+                                        }
+                                    }))
+                                    .child("Import from .minecraft"),
+                            )
+                            .child(
+                                MaterialButton::new("inst-delete-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .disabled(selected_instance.is_none() || app.service.instances.instances.len() <= 1)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(id) = this.service.instances.selected_instance_id.clone() {
+                                            match this.service.instance_delete(&id) {
+                                                Ok(()) => {
+                                                    this.refresh_worlds_cache();
+                                                    this.refresh_installed_mods_cache();
+                                                    this.set_status("Deleted instance.", cx);
+                                                }
+                                                Err(e) => this.set_status(format!("Delete failed: {e}"), cx),
+                                            }
+                                        }
+                                    }))
+                                    .child("Delete"),
+                            ),
+                    ),
+            ),
+        )
+        .child(
+            MaterialCard::new("inst-builds-card", CardVariant::Outlined).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(0.75))
+                    .p(rem(1.0))
+                    .child(section_title("inst-builds-title", format!("Engine Builds ({selected_engine})")))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rem(0.5))
+                            .child(
+                                div().w(px(280.0)).child(
+                                    TextField::new("inst-build-path-field", &app.build_path_input)
+                                        .variant(TextFieldVariant::Outlined)
+                                        .placeholder("Path to local .zip / .tar.gz / binary..."),
+                                ),
+                            )
+                            .child(
+                                MaterialButton::new("inst-import-build-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .on_click(cx.listener({
+                                        let eng = selected_engine.clone();
+                                        move |this, _, _, cx| {
+                                            let path_str = this.build_path_input.read(cx).value().trim().to_string();
+                                            if path_str.is_empty() {
+                                                this.set_status("Enter a build archive or binary path first.", cx);
+                                                return;
+                                            }
+                                            match this.service.import_local_build(std::path::Path::new(&path_str), &eng) {
+                                                Ok(b) => this.set_status(format!("Imported local build {}", b.version), cx),
+                                                Err(e) => this.set_status(format!("Import build failed: {e}"), cx),
+                                            }
+                                        }
+                                    }))
+                                    .child("Import Local Build"),
+                            )
+                            .child(
+                                MaterialButton::new("inst-refresh-releases-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .on_click(cx.listener({
+                                        let eng = selected_engine.clone();
+                                        move |this, _, _, cx| {
+                                            match this.service.refresh_engine_releases(&eng) {
+                                                Ok(n) => this.set_status(format!("Refreshed {n} release(s) for {eng}."), cx),
+                                                Err(e) => this.set_status(format!("Refresh failed: {e}"), cx),
+                                            }
+                                        }
+                                    }))
+                                    .child("Refresh Releases"),
+                            ),
+                    )
+                    .child(
+                        div().flex().flex_col().gap(rem(0.35)).children(
+                            engine_builds.into_iter().take(6).map(|b| {
+                                let ver = b.version.clone();
+                                let is_pinned = selected_pinned.as_deref() == Some(ver.as_str());
+                                ListItem::new(format!("build-row-{}", b.version), format!("{} ({})", b.version, b.channel.label()))
+                                    .supporting(if b.installed {
+                                        if b.prepared { "Installed & Prepared" } else { "Installed (resources not prepared)" }
+                                    } else {
+                                        "Available for download"
+                                    })
+                                    .selected(is_pinned)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(inst) = this.service.instances.selected_mut() {
+                                            inst.pinned_version = Some(ver.clone());
+                                            let _ = this.service.save_all();
+                                            this.set_status(format!("Pinned version {ver}"), cx);
+                                        }
+                                    }))
+                            }),
+                        ),
+                    ),
             ),
         )
         .child(

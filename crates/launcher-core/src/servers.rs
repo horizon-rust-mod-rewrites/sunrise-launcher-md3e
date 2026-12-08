@@ -4,6 +4,7 @@ use crate::engine::EngineId;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -116,6 +117,99 @@ impl ManagedServer {
     pub fn join_address(&self) -> String {
         format!("127.0.0.1:{}", self.settings.port)
     }
+
+    /// Writes `eula.txt` and `server.toml` inside `self.server_dir` so `sunrise-server` uses
+    /// the configured port, MOTD, game mode, difficulty, and offline `online_mode` setting.
+    pub fn write_config_files(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.server_dir)?;
+        std::fs::write(
+            self.server_dir.join("eula.txt"),
+            "# Agreed via Sunrise Launcher MD3E\neula=true\n",
+        )?;
+        let escaped_motd = self.settings.motd.replace('"', "\\\"");
+        let toml = format!(
+            "[server]\nport = {}\nmotd = \"{}\"\nmax_players = {}\nonline_mode = {}\npvp = {}\n\n[world]\ngame_mode = \"{}\"\ndifficulty = \"{}\"\nview_distance = {}\nsimulation_distance = {}\n",
+            self.settings.port,
+            escaped_motd,
+            self.settings.max_players,
+            self.settings.online_mode,
+            self.settings.pvp,
+            self.settings.game_mode.to_ascii_lowercase(),
+            self.settings.difficulty.to_ascii_lowercase(),
+            self.settings.view_distance,
+            self.settings.simulation_distance,
+        );
+        std::fs::write(self.server_dir.join("server.toml"), toml)?;
+        Ok(())
+    }
+
+    /// Zips the server world and configuration files into `<server_dir>/backups/`.
+    pub fn backup_server(&mut self) -> Result<ServerBackup> {
+        use std::io::Write;
+        std::fs::create_dir_all(&self.server_dir)?;
+        let backups_dir = self.server_dir.join("backups");
+        std::fs::create_dir_all(&backups_dir)?;
+        let ts = Utc::now().format("%Y-%m-%d_%H-%M-%S");
+        let filename = format!("backup-{ts}.zip");
+        let out_path = backups_dir.join(&filename);
+
+        let file = std::fs::File::create(&out_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        for name in ["server.toml", "eula.txt"] {
+            let p = self.server_dir.join(name);
+            if p.is_file() {
+                zip.start_file(name, opts)?;
+                zip.write_all(&std::fs::read(&p)?)?;
+            }
+        }
+        let world_dir = self.server_dir.join("world");
+        if world_dir.is_dir() {
+            zip_server_dir(&mut zip, &self.server_dir, &world_dir, opts)?;
+        }
+        zip.finish()?;
+
+        let size_bytes = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        let entry = ServerBackup {
+            filename,
+            created_at: Utc::now(),
+            size_bytes,
+        };
+        self.backups.insert(0, entry.clone());
+        let keep = self.settings.backups_to_keep as usize;
+        if keep > 0 && self.backups.len() > keep {
+            for old in self.backups.drain(keep..) {
+                let _ = std::fs::remove_file(backups_dir.join(&old.filename));
+            }
+        }
+        Ok(entry)
+    }
+}
+
+fn zip_server_dir<W: std::io::Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    base: &Path,
+    dir: &Path,
+    opts: zip::write::SimpleFileOptions,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            zip_server_dir(zip, base, &p, opts)?;
+        } else if ft.is_file() {
+            let rel = p.strip_prefix(base)?.to_string_lossy().replace('\\', "/");
+            zip.start_file(rel, opts)?;
+            zip.write_all(&std::fs::read(&p)?)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

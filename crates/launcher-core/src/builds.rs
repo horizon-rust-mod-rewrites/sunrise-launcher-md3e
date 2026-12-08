@@ -37,6 +37,8 @@ pub struct GameBuild {
     pub prepared: bool,
     pub extras_enabled: bool,
     pub binary_path: Option<PathBuf>,
+    #[serde(default)]
+    pub resources_dir: Option<PathBuf>,
     pub download_url: Option<String>,
     pub sha256: Option<String>,
     pub published_at: Option<DateTime<Utc>>,
@@ -91,6 +93,12 @@ impl BuildCatalog {
                 if b.published_at.is_some() {
                     existing.published_at = b.published_at;
                 }
+                if b.prepared {
+                    existing.prepared = true;
+                }
+                if b.resources_dir.is_some() {
+                    existing.resources_dir = b.resources_dir;
+                }
                 if b.installed && b.binary_path.is_some() {
                     existing.installed = true;
                     existing.binary_path = b.binary_path;
@@ -144,6 +152,7 @@ impl BuildCatalog {
             prepared: false,
             extras_enabled: true,
             binary_path: Some(dest_bin),
+            resources_dir: None,
             download_url: None,
             sha256: Some(digest),
             published_at: Some(Utc::now()),
@@ -177,6 +186,7 @@ mod tests {
             prepared: false,
             extras_enabled: true,
             binary_path: None,
+            resources_dir: None,
             download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
             sha256: None,
             published_at: None,
@@ -190,6 +200,7 @@ mod tests {
             prepared: false,
             extras_enabled: true,
             binary_path: None,
+            resources_dir: None,
             download_url: Some("https://github.com/sunrise-org/sunrise/releases/download/nightly/sunrise-linux-x86_64.tar.gz".into()),
             sha256: None,
             published_at: None,
@@ -216,6 +227,7 @@ mod tests {
             prepared: false,
             extras_enabled: true,
             binary_path: Some(fake_bin),
+            resources_dir: None,
             download_url: Some("https://github.com/sunrise-org/sunrise/releases/download/v1.4.1/sunrise-linux-x86_64.tar.gz".into()),
             sha256: Some("abc".into()),
             published_at: None,

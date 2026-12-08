@@ -74,6 +74,7 @@ impl EngineAdapter for SunriseEngine {
                 prepared: false,
                 extras_enabled: true,
                 binary_path: None,
+                resources_dir: None,
                 download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
                 published_at: None,
@@ -87,6 +88,7 @@ impl EngineAdapter for SunriseEngine {
                 prepared: false,
                 extras_enabled: true,
                 binary_path: None,
+                resources_dir: None,
                 download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
                 published_at: None,
@@ -100,6 +102,7 @@ impl EngineAdapter for SunriseEngine {
                 prepared: false,
                 extras_enabled: true,
                 binary_path: None,
+                resources_dir: None,
                 download_url: Some("https://github.com/sunrise-org/sunrise/releases".into()),
                 sha256: None,
                 published_at: None,
@@ -145,11 +148,18 @@ impl EngineAdapter for SunriseEngine {
             .unwrap_or_else(|| PathBuf::from(exe_name("sunrise-client")));
 
         let mut args = Vec::new();
-        if let Some(resources_dir) = program
-            .parent()
-            .map(|p| p.join("resources"))
+        let resolved_resources = build
+            .resources_dir
+            .as_ref()
             .filter(|p| p.is_dir())
-        {
+            .cloned()
+            .or_else(|| {
+                program
+                    .parent()
+                    .map(|p| p.join("resources"))
+                    .filter(|p| p.is_dir())
+            });
+        if let Some(resources_dir) = resolved_resources {
             args.push("--resources".into());
             args.push(resources_dir.to_string_lossy().to_string());
         }
@@ -339,13 +349,31 @@ impl ModProvider for SunriseModProvider {
             },
         ];
 
-        Ok(catalog
+        let mut merged = catalog;
+        if matches!(kind, ModKind::NativeMod | ModKind::ContentMod)
+            && (!q.is_empty() || engine.as_str() == SUNRISE_ENGINE_ID)
+            && let Ok(live) = launcher_core::net::fetch_sunrise_mod_registry(engine)
+            && !live.is_empty()
+        {
+            let mut seen: std::collections::HashSet<String> =
+                live.iter().map(|m| m.id.clone()).collect();
+            let mut combined = live;
+            for item in merged {
+                if seen.insert(item.id.clone()) {
+                    combined.push(item);
+                }
+            }
+            merged = combined;
+        }
+
+        Ok(merged
             .into_iter()
             .filter(|m| m.kind == kind && m.compatible_engines.contains(engine))
             .filter(|m| {
                 q.is_empty()
                     || m.name.to_ascii_lowercase().contains(&q)
                     || m.summary.to_ascii_lowercase().contains(&q)
+                    || m.id.to_ascii_lowercase().contains(&q)
             })
             .collect())
     }

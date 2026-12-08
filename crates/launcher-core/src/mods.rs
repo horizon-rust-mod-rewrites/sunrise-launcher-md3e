@@ -112,6 +112,16 @@ pub fn toggle_installed_mod(path: &Path) -> Result<PathBuf> {
     Ok(next_path)
 }
 
+/// Removes an installed mod or pack from disk.
+pub fn remove_installed_mod(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 /// Scans an instance directory for installed mods or packs of a given [`ModKind`],
 /// computing SHA-256 checksums for files so hash checks and VirusTotal links work immediately.
 pub fn scan_installed(instance_dir: &Path, engine: &EngineId, kind: ModKind) -> Vec<ModEntry> {

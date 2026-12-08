@@ -129,6 +129,50 @@ impl ProfileStore {
             false
         }
     }
+
+    pub fn rename_profile(&mut self, id: &str, new_name: &str) -> Result<LocalProfile> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Username cannot be empty");
+        }
+        let new_uuid = offline_uuid_for(trimmed);
+        let new_id = new_uuid.to_string();
+        if self
+            .profiles
+            .iter()
+            .any(|p| p.id != id && (p.id == new_id || p.username.eq_ignore_ascii_case(trimmed)))
+        {
+            anyhow::bail!("A profile named '{trimmed}' already exists");
+        }
+        let prof = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Profile not found: {id}"))?;
+        prof.username = trimmed.to_string();
+        prof.offline_uuid = new_uuid;
+        prof.id = new_id.clone();
+        let cloned = prof.clone();
+        if self.active_profile_id.as_deref() == Some(id) {
+            self.active_profile_id = Some(new_id);
+        }
+        Ok(cloned)
+    }
+
+    pub fn delete_profile(&mut self, id: &str) -> Result<()> {
+        if self.profiles.len() <= 1 {
+            anyhow::bail!("Cannot delete the last remaining local profile");
+        }
+        let before = self.profiles.len();
+        self.profiles.retain(|p| p.id != id);
+        if self.profiles.len() == before {
+            anyhow::bail!("Profile not found: {id}");
+        }
+        if self.active_profile_id.as_deref() == Some(id) {
+            self.active_profile_id = self.profiles.first().map(|p| p.id.clone());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

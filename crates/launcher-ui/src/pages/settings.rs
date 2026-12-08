@@ -159,6 +159,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap(rem(0.5))
                             .child(
                                 MaterialButton::new("clear-cache-btn")
@@ -178,6 +179,19 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .child("Clear Cached Downloads"),
                             )
                             .child(
+                                MaterialButton::new("open-data-dir-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let root = this.service.data_root();
+                                        let _ = std::fs::create_dir_all(&root);
+                                        match launcher_core::storage::open_path_in_file_manager(&root) {
+                                            Ok(()) => this.set_status(format!("Opened {}", root.display()), cx),
+                                            Err(e) => this.set_status(format!("Open folder failed: {e}"), cx),
+                                        }
+                                    }))
+                                    .child("Open Data Folder"),
+                            )
+                            .child(
                                 MaterialButton::new("refresh-storage-btn")
                                     .variant(ButtonVariant::Outlined)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -186,6 +200,158 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     }))
                                     .child("Refresh"),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rem(0.5))
+                            .pt(rem(0.35))
+                            .child(
+                                div().w(px(280.0)).child(
+                                    TextField::new("relocate-data-field", &app.relocate_input)
+                                        .variant(TextFieldVariant::Outlined)
+                                        .placeholder("New empty data folder path..."),
+                                ),
+                            )
+                            .child(
+                                MaterialButton::new("relocate-data-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let dst = this.relocate_input.read(cx).value().trim().to_string();
+                                        if dst.is_empty() {
+                                            this.set_status("Enter a destination folder path first.", cx);
+                                            return;
+                                        }
+                                        match this.service.location.relocate_to(std::path::Path::new(&dst)) {
+                                            Ok(()) => {
+                                                this.refresh_storage_cache();
+                                                this.set_status(format!("Relocated data folder to {dst}"), cx);
+                                            }
+                                            Err(e) => this.set_status(format!("Relocate failed: {e}"), cx),
+                                        }
+                                    }))
+                                    .child("Relocate Data Folder"),
+                            ),
+                    ),
+            ),
+        )
+        .child(
+            MaterialCard::new("mc-install-settings-card", CardVariant::Outlined).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(0.75))
+                    .p(rem(1.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(section_title("mc-install-title", "Minecraft Installation (.minecraft / Prism / Modrinth)"))
+                            .child(
+                                MaterialButton::new("mc-rescan-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .button_size(ButtonSize::Small)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_mc_installs_cache();
+                                        let n = this.detected_mc_installs.len();
+                                        this.set_status(format!("Detected {n} Minecraft installation(s)."), cx);
+                                    }))
+                                    .child("Re-scan"),
+                            ),
+                    )
+                    .child(supporting_info(
+                        "mc-install-current",
+                        format!(
+                            "Configured path: {}",
+                            app.service
+                                .settings
+                                .minecraft_install_dir
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "Auto-detect".into())
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rem(0.5))
+                            .child(
+                                div().w(px(300.0)).child(
+                                    TextField::new("mc-dir-custom-field", &app.mc_dir_input)
+                                        .variant(TextFieldVariant::Outlined)
+                                        .placeholder("Custom .minecraft or instance path..."),
+                                ),
+                            )
+                            .child(
+                                MaterialButton::new("mc-dir-save-btn")
+                                    .variant(ButtonVariant::Filled)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let val = this.mc_dir_input.read(cx).value().trim().to_string();
+                                        this.service.settings.minecraft_install_dir = if val.is_empty() {
+                                            None
+                                        } else {
+                                            Some(std::path::PathBuf::from(val))
+                                        };
+                                        let _ = this.service.save_all();
+                                        this.refresh_mc_installs_cache();
+                                        this.set_status("Updated Minecraft installation path.", cx);
+                                    }))
+                                    .child("Save Path"),
+                            ),
+                    )
+                    .children(app.detected_mc_installs.iter().enumerate().map(|(idx, mc)| {
+                        let root = mc.root_dir.clone();
+                        let source_label = mc.source.clone();
+                        let is_selected = app
+                            .service
+                            .settings
+                            .minecraft_install_dir
+                            .as_ref()
+                            .is_some_and(|p| p == &mc.root_dir);
+                        ListItem::new(format!("mc-detected-{idx}"), mc.source.clone())
+                            .supporting(format!(
+                                "{} • Versions: {}",
+                                mc.root_dir.display(),
+                                if mc.versions.is_empty() {
+                                    "unknown".to_string()
+                                } else {
+                                    mc.versions.join(", ")
+                                }
+                            ))
+                            .selected(is_selected)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.service.settings.minecraft_install_dir = Some(root.clone());
+                                let _ = this.service.save_all();
+                                this.set_status(format!("Selected {source_label}: {}", root.display()), cx);
+                            }))
+                    })),
+            ),
+        )
+        .child(
+            MaterialCard::new("launcher-behavior-card", CardVariant::Outlined).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(0.5))
+                    .p(rem(1.0))
+                    .child(section_title("launcher-behavior-title", "Launcher Behavior"))
+                    .child(
+                        MaterialSwitch::new("opt-close-on-launch", "Close Launcher on Play")
+                            .show_label(true)
+                            .checked(app.service.settings.close_launcher_on_play)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                this.service.settings.close_launcher_on_play = *on;
+                                let _ = this.service.save_all();
+                                cx.notify();
+                            })),
                     ),
             ),
         )

@@ -30,11 +30,21 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         ),
     };
 
-    let build_label = instance
+    let active_build = instance
         .as_ref()
-        .and_then(|i| app.service.resolve_build_for_instance(i))
+        .and_then(|i| app.service.resolve_build_for_instance(i));
+    let build_label = active_build
+        .as_ref()
         .map(|b| format!("{} ({})", b.version, b.channel.label()))
         .unwrap_or_else(|| "No build resolved".into());
+    let resources_prepared = active_build
+        .as_ref()
+        .is_some_and(|b| b.prepared || b.resources_dir.as_ref().is_some_and(|d| d.is_dir()));
+    let mc_install_label = app
+        .detected_mc_installs
+        .first()
+        .map(|mc| format!("MC: {}", mc.source))
+        .unwrap_or_else(|| "MC: Not detected".into());
 
     let player_label = profile
         .as_ref()
@@ -77,6 +87,16 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .gap(rem(0.5))
                             .child(status_fact_chip("home-chip-engine", format!("Engine: {engine_id}"), StatusKind::Tonal))
                             .child(status_fact_chip("home-chip-build", format!("Build: {build_label}"), StatusKind::Neutral))
+                            .child(status_fact_chip(
+                                "home-chip-resources",
+                                if resources_prepared { "Resources: Prepared" } else { "Resources: Not Prepared" },
+                                if resources_prepared { StatusKind::Success } else { StatusKind::Neutral },
+                            ))
+                            .child(status_fact_chip(
+                                "home-chip-mc",
+                                mc_install_label,
+                                if app.detected_mc_installs.is_empty() { StatusKind::Neutral } else { StatusKind::Tonal },
+                            ))
                             .child(status_fact_chip("home-chip-playtime", format!("Play time: {play_time}"), StatusKind::Success))
                             .child(status_fact_chip("home-chip-offline", "Offline Mode (No Microsoft Login)", StatusKind::Neutral)),
                     )
@@ -120,6 +140,35 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     }))
                                     .disabled(inst_id.is_empty() || app.is_downloading)
                                     .child(if app.is_downloading { "Downloading..." } else { "Download Build" }),
+                            )
+                            .child(
+                                MaterialButton::new("hero-prepare-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .button_size(ButtonSize::Large)
+                                    .disabled(inst_id.is_empty() || app.is_preparing)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_background_prepare(None, cx);
+                                    }))
+                                    .child(if app.is_preparing { "Preparing..." } else { "Prepare Resources" }),
+                            )
+                            .child(
+                                MaterialButton::new("hero-open-folder-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .button_size(ButtonSize::Large)
+                                    .disabled(inst_id.is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(inst) = this.service.selected_instance().cloned() {
+                                            let _ = std::fs::create_dir_all(&inst.game_dir);
+                                            match launcher_core::storage::open_path_in_file_manager(&inst.game_dir) {
+                                                Ok(()) => this.set_status(
+                                                    format!("Opened {}", inst.game_dir.display()),
+                                                    cx,
+                                                ),
+                                                Err(e) => this.set_status(format!("Open folder failed: {e}"), cx),
+                                            }
+                                        }
+                                    }))
+                                    .child("Open Game Folder"),
                             )
                             .child(
                                 MaterialButton::new("hero-shortcut-btn")

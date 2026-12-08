@@ -32,29 +32,59 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         _ => ModKind::DataPack,
     };
 
-    let entries = if !app.live_modrinth_results.is_empty() && is_modrinth_tab {
+    let query = app.mods_search_input.read(cx).value().to_string();
+    let q_lower = query.trim().to_ascii_lowercase();
+
+    let entries: Vec<_> = if !app.live_modrinth_results.is_empty() && is_modrinth_tab {
         app.live_modrinth_results.clone()
+    } else if !app.live_registry_results.is_empty() && app.mods_tab == "discover" {
+        app.live_registry_results
+            .iter()
+            .filter(|m| {
+                q_lower.is_empty()
+                    || m.name.to_ascii_lowercase().contains(&q_lower)
+                    || m.summary.to_ascii_lowercase().contains(&q_lower)
+            })
+            .cloned()
+            .collect()
     } else {
-        match app.mods_tab.as_str() {
+        let base = match app.mods_tab.as_str() {
             "installed" => app.cached_installed_mods.clone(),
             "resourcepacks" => app
                 .service
-                .discover_mods("", ModKind::ResourcePack, &active_engine),
+                .discover_mods(&query, ModKind::ResourcePack, &active_engine),
             "shaderpacks" => app
                 .service
-                .discover_mods("", ModKind::ShaderPack, &active_engine),
+                .discover_mods(&query, ModKind::ShaderPack, &active_engine),
             "datapacks" => app
                 .service
-                .discover_mods("", ModKind::DataPack, &active_engine),
+                .discover_mods(&query, ModKind::DataPack, &active_engine),
             _ => {
-                let mut list = app.service.discover_mods("", ModKind::NativeMod, &active_engine);
-                list.extend(app.service.discover_mods("", ModKind::ContentMod, &active_engine));
+                let mut list = app
+                    .service
+                    .discover_mods(&query, ModKind::NativeMod, &active_engine);
+                list.extend(
+                    app.service
+                        .discover_mods(&query, ModKind::ContentMod, &active_engine),
+                );
                 list
             }
+        };
+        if q_lower.is_empty() {
+            base
+        } else {
+            base.into_iter()
+                .filter(|m| {
+                    m.name.to_ascii_lowercase().contains(&q_lower)
+                        || m.summary.to_ascii_lowercase().contains(&q_lower)
+                        || m.id.to_ascii_lowercase().contains(&q_lower)
+                })
+                .collect()
         }
     };
 
     let engine_for_modrinth = active_engine.clone();
+    let engine_for_registry = active_engine.clone();
 
     div()
         .flex()
@@ -78,6 +108,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(rem(0.75))
@@ -85,38 +116,72 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     "Engine '{}' • All links verified against HTTPS allowlist • SHA-256 hashsum & VirusTotal scan enabled",
                     active_engine
                 )))
-                .when(is_installed_tab, |el| {
-                    el.child(
-                        MaterialButton::new("refresh-installed-mods-btn")
-                            .variant(ButtonVariant::Tonal)
-                            .button_size(ButtonSize::Small)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_installed_mods_cache();
-                                this.set_status("Refreshed installed mods & packs.", cx);
-                            }))
-                            .child("Refresh"),
-                    )
-                })
-                .when(is_modrinth_tab, |el| {
-                    el.child(
-                        MaterialButton::new("fetch-modrinth-live-btn")
-                            .variant(ButtonVariant::Tonal)
-                            .button_size(ButtonSize::Small)
-                            .disabled(app.is_searching_modrinth)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_background_modrinth_search(
-                                    modrinth_kind,
-                                    engine_for_modrinth.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child(if app.is_searching_modrinth {
-                                "Searching..."
-                            } else {
-                                "Fetch Live Modrinth"
-                            }),
-                    )
-                }),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(rem(0.5))
+                        .child(
+                            div().w(px(230.0)).child(
+                                TextField::new("mods-search-field", &app.mods_search_input)
+                                    .variant(TextFieldVariant::Outlined)
+                                    .placeholder("Search mods or packs..."),
+                            ),
+                        )
+                        .when(app.mods_tab == "discover", |el| {
+                            el.child(
+                                MaterialButton::new("fetch-sunrise-registry-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .button_size(ButtonSize::Small)
+                                    .disabled(app.is_searching_modrinth)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_background_sunrise_registry(
+                                            engine_for_registry.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(if app.is_searching_modrinth {
+                                        "Fetching..."
+                                    } else {
+                                        "Fetch Live Registry"
+                                    }),
+                            )
+                        })
+                        .when(is_installed_tab, |el| {
+                            el.child(
+                                MaterialButton::new("refresh-installed-mods-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .button_size(ButtonSize::Small)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_installed_mods_cache();
+                                        this.set_status("Refreshed installed mods & packs.", cx);
+                                    }))
+                                    .child("Refresh"),
+                            )
+                        })
+                        .when(is_modrinth_tab, |el| {
+                            el.child(
+                                MaterialButton::new("fetch-modrinth-live-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .button_size(ButtonSize::Small)
+                                    .disabled(app.is_searching_modrinth)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_background_modrinth_search(
+                                            modrinth_kind,
+                                            engine_for_modrinth.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(if app.is_searching_modrinth {
+                                        "Searching..."
+                                    } else {
+                                        "Search Modrinth"
+                                    }),
+                            )
+                        }),
+                ),
         )
         .when(is_installed_tab && entries.is_empty(), |el| {
             el.child(
@@ -131,11 +196,13 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .child(
             div().flex().flex_col().gap(rem(0.75)).children(
                 entries.into_iter().enumerate().map(|(idx, m)| {
+                    let mod_for_install = m.clone();
                     let mod_for_hash = m.clone();
                     let mod_for_vt = m.clone();
                     let installed_path_opt = m.installed_path.clone();
                     let is_enabled = m.enabled;
                     let mod_name_toggle = m.name.clone();
+                    let mod_name_remove = m.name.clone();
                     let sha_badge = m
                         .sha256
                         .as_deref()
@@ -181,7 +248,20 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .flex_wrap()
                                     .gap(rem(0.5))
                                     .pt(rem(0.25))
+                                    .when(installed_path_opt.is_none() && m.download_url.is_some(), |el| {
+                                        el.child(
+                                            MaterialButton::new(format!("install-mod-{idx}-{}", m.id))
+                                                .variant(ButtonVariant::Filled)
+                                                .button_size(ButtonSize::Small)
+                                                .disabled(app.is_installing_mod)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_background_mod_install(mod_for_install.clone(), cx);
+                                                }))
+                                                .child(if app.is_installing_mod { "Installing..." } else { "Install" }),
+                                        )
+                                    })
                                     .when_some(installed_path_opt, |el, path_for_toggle| {
+                                        let path_for_remove = path_for_toggle.clone();
                                         el.child(
                                             MaterialButton::new(format!("toggle-mod-{idx}-{}", m.id))
                                                 .variant(ButtonVariant::Filled)
@@ -200,6 +280,25 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                                     }
                                                 }))
                                                 .child(if is_enabled { "Disable" } else { "Enable" }),
+                                        )
+                                        .child(
+                                            MaterialButton::new(format!("remove-mod-{idx}-{}", m.id))
+                                                .variant(ButtonVariant::Outlined)
+                                                .button_size(ButtonSize::Small)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match launcher_core::mods::remove_installed_mod(&path_for_remove) {
+                                                        Ok(()) => {
+                                                            this.refresh_installed_mods_cache();
+                                                            this.refresh_storage_cache();
+                                                            this.set_status(
+                                                                format!("Removed '{mod_name_remove}'."),
+                                                                cx,
+                                                            );
+                                                        }
+                                                        Err(err) => this.set_status(format!("Remove failed: {err}"), cx),
+                                                    }
+                                                }))
+                                                .child("Remove"),
                                         )
                                     })
                                     .child(

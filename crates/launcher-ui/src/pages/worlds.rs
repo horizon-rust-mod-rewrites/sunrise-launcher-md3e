@@ -8,6 +8,7 @@ use launcher_core::worlds::{backup_world, copy_world, delete_world};
 
 pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElement {
     let worlds = app.cached_worlds.clone();
+    let screenshots = app.cached_screenshots.clone();
 
     div()
         .flex()
@@ -21,14 +22,36 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                 .justify_between()
                 .child(section_title("worlds-heading", "Single-Player Worlds"))
                 .child(
-                    MaterialButton::new("worlds-refresh-btn")
-                        .variant(ButtonVariant::Tonal)
-                        .button_size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_worlds_cache();
-                            this.set_status("Refreshed worlds list.", cx);
-                        }))
-                        .child("Refresh"),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(rem(0.5))
+                        .child(
+                            MaterialButton::new("worlds-open-saves-btn")
+                                .variant(ButtonVariant::Outlined)
+                                .button_size(ButtonSize::Small)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(inst) = this.service.selected_instance().cloned() {
+                                        let saves = inst.game_dir.join("saves");
+                                        let _ = std::fs::create_dir_all(&saves);
+                                        match launcher_core::storage::open_path_in_file_manager(&saves) {
+                                            Ok(()) => this.set_status(format!("Opened {}", saves.display()), cx),
+                                            Err(e) => this.set_status(format!("Open folder failed: {e}"), cx),
+                                        }
+                                    }
+                                }))
+                                .child("Open Saves Folder"),
+                        )
+                        .child(
+                            MaterialButton::new("worlds-refresh-btn")
+                                .variant(ButtonVariant::Tonal)
+                                .button_size(ButtonSize::Small)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_worlds_cache();
+                                    this.set_status("Refreshed worlds & screenshots.", cx);
+                                }))
+                                .child("Refresh"),
+                        ),
                 ),
         )
         .when(worlds.is_empty(), |el| {
@@ -155,6 +178,86 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     }))
                                     .child("Delete"),
                             ),
+                    ),
+            )
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .pt(rem(0.75))
+                .child(section_title("screenshots-heading", format!("Screenshots ({})", screenshots.len())))
+                .child(
+                    MaterialButton::new("open-screenshots-dir-btn")
+                        .variant(ButtonVariant::Outlined)
+                        .button_size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(inst) = this.service.selected_instance().cloned() {
+                                let dir = inst.game_dir.join("screenshots");
+                                let _ = std::fs::create_dir_all(&dir);
+                                match launcher_core::storage::open_path_in_file_manager(&dir) {
+                                    Ok(()) => this.set_status(format!("Opened {}", dir.display()), cx),
+                                    Err(e) => this.set_status(format!("Open folder failed: {e}"), cx),
+                                }
+                            }
+                        }))
+                        .child("Open Screenshots Folder"),
+                ),
+        )
+        .when(screenshots.is_empty(), |el| {
+            el.child(
+                MaterialCard::new("empty-screenshots-card", CardVariant::Outlined).child(
+                    div().p(rem(1.0)).child(supporting_info(
+                        "screenshots-empty-info",
+                        "No screenshots found in the selected instance's screenshots/ directory.",
+                    )),
+                ),
+            )
+        })
+        .children(screenshots.into_iter().enumerate().map(|(idx, s)| {
+            let s_path = s.path.clone();
+            let s_name = s.name.clone();
+            MaterialCard::new(format!("screenshot-card-{idx}-{}", s.name), CardVariant::Outlined).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .p(rem(0.85))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rem(0.15))
+                            .child(section_title(format!("ss-title-{idx}"), s.name))
+                            .child(supporting_info(
+                                format!("ss-meta-{idx}"),
+                                format!(
+                                    "{} • {}",
+                                    format_bytes(s.size_bytes),
+                                    s.taken_at
+                                        .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+                                        .unwrap_or_else(|| "Unknown time".into())
+                                ),
+                            )),
+                    )
+                    .child(
+                        MaterialButton::new(format!("ss-del-{idx}"))
+                            .variant(ButtonVariant::Outlined)
+                            .button_size(ButtonSize::Small)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                match launcher_core::screenshots::delete_screenshot(&s_path) {
+                                    Ok(()) => {
+                                        this.refresh_worlds_cache();
+                                        this.refresh_storage_cache();
+                                        this.set_status(format!("Deleted screenshot '{s_name}'."), cx);
+                                    }
+                                    Err(e) => this.set_status(format!("Delete failed: {e}"), cx),
+                                }
+                            }))
+                            .child("Delete"),
                     ),
             )
         }))

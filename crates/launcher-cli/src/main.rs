@@ -74,6 +74,43 @@ enum Commands {
         engine: String,
         #[arg(long, default_value = "")]
         query: String,
+        #[arg(long)]
+        live: bool,
+        #[arg(long)]
+        install: Option<String>,
+        #[arg(long)]
+        remove: Option<PathBuf>,
+        #[arg(long)]
+        toggle: Option<PathBuf>,
+    },
+    /// Detect real Minecraft installations on this system
+    DetectMc,
+    /// Prepare Sunrise/Horizon engine resources from a real Minecraft installation
+    Prepare {
+        #[arg(long)]
+        minecraft: Option<PathBuf>,
+        #[arg(long)]
+        server_jar: Option<PathBuf>,
+    },
+    /// Import worlds, packs, screenshots, and settings from a real Minecraft instance folder
+    ImportMc {
+        path: PathBuf,
+    },
+    /// Import a local engine build archive (.zip / .tar.gz) or binary
+    ImportBuild {
+        path: PathBuf,
+        #[arg(long, default_value = "sunrise")]
+        engine: String,
+    },
+    /// Manage screenshots in the selected instance
+    Screenshots {
+        #[command(subcommand)]
+        action: ScreenshotAction,
+    },
+    /// Manage local Sunrise/Horizon servers
+    Server {
+        #[command(subcommand)]
+        action: ServerAction,
     },
     /// Manage worlds in an instance
     Worlds {
@@ -87,6 +124,27 @@ enum Commands {
         #[arg(long)]
         clear_cache: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ScreenshotAction {
+    List,
+    Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum ServerAction {
+    List,
+    Create {
+        name: String,
+        #[arg(long, default_value = "sunrise")]
+        engine: String,
+        #[arg(long, default_value_t = 25565)]
+        port: u16,
+    },
+    Start { id: String },
+    Stop { id: String },
+    Backup { id: String },
 }
 
 #[derive(Subcommand)]
@@ -309,28 +367,174 @@ fn main() -> Result<()> {
                 println!("Created desktop shortcut: {}", path.display());
             }
         },
-        Commands::Mods { engine, query } => {
-            let engine_id = EngineId::new(engine);
-            for kind in [
-                ModKind::NativeMod,
-                ModKind::ContentMod,
-                ModKind::ResourcePack,
-                ModKind::ShaderPack,
-                ModKind::DataPack,
-            ] {
-                let found = service.discover_mods(&query, kind, &engine_id);
-                for m in found {
+        Commands::Mods {
+            engine,
+            query,
+            live,
+            install,
+            remove,
+            toggle,
+        } => {
+            if let Some(path) = remove {
+                launcher_core::mods::remove_installed_mod(&path)?;
+                println!("Removed {}", path.display());
+            } else if let Some(path) = toggle {
+                let new_path = launcher_core::mods::toggle_installed_mod(&path)?;
+                println!("Toggled -> {}", new_path.display());
+            } else {
+                let engine_id = EngineId::new(engine);
+                let mut found = Vec::new();
+                for kind in [
+                    ModKind::NativeMod,
+                    ModKind::ContentMod,
+                    ModKind::ResourcePack,
+                    ModKind::ShaderPack,
+                    ModKind::DataPack,
+                ] {
+                    if live {
+                        if let Ok(items) = service.search_live_modrinth(&query, kind, &engine_id) {
+                            found.extend(items);
+                        }
+                    } else {
+                        found.extend(service.discover_mods(&query, kind, &engine_id));
+                    }
+                }
+                if let Some(target_id) = install {
+                    let entry = found
+                        .into_iter()
+                        .find(|m| m.id == target_id || m.name.eq_ignore_ascii_case(&target_id))
+                        .ok_or_else(|| anyhow::anyhow!("Mod/pack not found: {target_id}"))?;
+                    let installed = service.install_mod_into_selected(&entry)?;
                     println!(
-                        "[{}] {} v{} ({}) — {}",
-                        m.kind.label(),
-                        m.name,
-                        m.version,
-                        m.source,
-                        m.summary
+                        "Installed '{}' ({})",
+                        installed.name,
+                        installed
+                            .installed_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    );
+                } else {
+                    for m in found {
+                        println!(
+                            "[{}] {} ({}) v{} [{}] — {}",
+                            m.kind.label(),
+                            m.name,
+                            m.id,
+                            m.version,
+                            m.source,
+                            m.summary
+                        );
+                    }
+                }
+            }
+        }
+        Commands::DetectMc => {
+            let installs = service.detect_minecraft_installations();
+            if installs.is_empty() {
+                println!("No Minecraft installations detected.");
+            } else {
+                for mc in installs {
+                    println!(
+                        "{} | {} | versions: {} | assets: {} | libs: {}",
+                        mc.source,
+                        mc.root_dir.display(),
+                        if mc.versions.is_empty() {
+                            "none".to_string()
+                        } else {
+                            mc.versions.join(", ")
+                        },
+                        mc.has_assets,
+                        mc.has_libraries
                     );
                 }
             }
         }
+        Commands::Prepare {
+            minecraft,
+            server_jar,
+        } => {
+            let out = service.prepare_selected_instance_resources(
+                minecraft.as_deref(),
+                server_jar.as_deref(),
+            )?;
+            println!("Prepared resources at {}", out.display());
+        }
+        Commands::ImportMc { path } => {
+            let count = service.import_minecraft_into_selected(&path)?;
+            println!("Imported {count} file(s) from {}", path.display());
+        }
+        Commands::ImportBuild { path, engine } => {
+            let engine_id = EngineId::new(engine);
+            let build = service.import_local_build(&path, &engine_id)?;
+            println!(
+                "Imported build {} for {} -> {:?}",
+                build.version, build.engine, build.binary_path
+            );
+        }
+        Commands::Screenshots { action } => match action {
+            ScreenshotAction::List => {
+                let list = service.screenshots_for_selected();
+                if list.is_empty() {
+                    println!("No screenshots found.");
+                } else {
+                    for s in list {
+                        println!(
+                            "{} ({}) — {}",
+                            s.name,
+                            format_bytes(s.size_bytes),
+                            s.path.display()
+                        );
+                    }
+                }
+            }
+            ScreenshotAction::Delete { name } => {
+                let list = service.screenshots_for_selected();
+                let entry = list
+                    .into_iter()
+                    .find(|s| s.name == name)
+                    .ok_or_else(|| anyhow::anyhow!("Screenshot not found: {name}"))?;
+                launcher_core::screenshots::delete_screenshot(&entry.path)?;
+                println!("Deleted screenshot '{name}'");
+            }
+        },
+        Commands::Server { action } => match action {
+            ServerAction::List => {
+                for srv in &service.servers.servers {
+                    println!(
+                        "{} | {} [{}] | port {} | running: {}",
+                        srv.id,
+                        srv.name,
+                        srv.engine,
+                        srv.settings.port,
+                        service.active_servers.contains_key(&srv.id)
+                    );
+                }
+            }
+            ServerAction::Create { name, engine, port } => {
+                let mut srv = service.create_server(&name, EngineId::new(engine))?;
+                if port != srv.settings.port {
+                    if let Some(s) = service.servers.servers.iter_mut().find(|s| s.id == srv.id) {
+                        s.settings.port = port;
+                        srv.settings.port = port;
+                    }
+                    service.save_all()?;
+                }
+                println!("Created server '{}' ({}) on port {}", srv.name, srv.id, srv.settings.port);
+            }
+            ServerAction::Start { id } => {
+                service.start_server(&id)?;
+                println!("Started server '{id}'");
+            }
+            ServerAction::Stop { id } => {
+                service.stop_server(&id)?;
+                println!("Stopped server '{id}'");
+            }
+            ServerAction::Backup { id } => {
+                let backup = service.backup_server(&id)?;
+                println!("Backed up server: {}", backup.filename);
+            }
+        },
         Commands::Worlds { action } => {
             let inst = service
                 .selected_instance()

@@ -75,27 +75,53 @@ pub struct LauncherApp {
     pub engine_filter: Option<EngineId>,
     pub mods_tab: String,
     pub live_modrinth_results: Vec<ModEntry>,
+    pub live_registry_results: Vec<ModEntry>,
     pub server_tab: String,
     pub selected_server_idx: usize,
     pub is_downloading: bool,
     pub is_searching_modrinth: bool,
     pub is_uploading_log: bool,
+    pub is_preparing: bool,
+    pub is_installing_mod: bool,
     pub theme_animating: bool,
     pub game_monitor_active: bool,
     pub cached_installed_mods: Vec<ModEntry>,
     pub cached_worlds: Vec<WorldSummary>,
+    pub cached_screenshots: Vec<launcher_core::screenshots::ScreenshotEntry>,
+    pub detected_mc_installs: Vec<launcher_core::mc_install::DetectedMinecraftInstall>,
     pub cached_storage_report: StorageReport,
     pub status_banner: Option<String>,
+    pub mods_search_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub profile_name_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub skin_path_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub instance_name_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub mc_dir_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub build_path_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub relocate_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub server_motd_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub server_port_input: gpui::Entity<gpui_kit::base::input::InputState>,
 }
 
 impl LauncherApp {
-    pub fn new(service: LauncherService) -> Self {
+    pub fn new(service: LauncherService, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cached_installed_mods = service
             .selected_instance()
             .map(|inst| service.installed_all_mods(inst))
             .unwrap_or_default();
         let cached_worlds = service.worlds_for_selected();
+        let cached_screenshots = service.screenshots_for_selected();
+        let detected_mc_installs = service.detect_minecraft_installations();
         let cached_storage_report = service.storage_report();
+
+        let mods_search_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let profile_name_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let skin_path_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let instance_name_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let mc_dir_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let build_path_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let relocate_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let server_motd_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let server_port_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
 
         Self {
             service,
@@ -104,17 +130,31 @@ impl LauncherApp {
             engine_filter: None,
             mods_tab: "discover".into(),
             live_modrinth_results: Vec::new(),
+            live_registry_results: Vec::new(),
             server_tab: "overview".into(),
             selected_server_idx: 0,
             is_downloading: false,
             is_searching_modrinth: false,
             is_uploading_log: false,
+            is_preparing: false,
+            is_installing_mod: false,
             theme_animating: false,
             game_monitor_active: false,
             cached_installed_mods,
             cached_worlds,
+            cached_screenshots,
+            detected_mc_installs,
             cached_storage_report,
             status_banner: None,
+            mods_search_input,
+            profile_name_input,
+            skin_path_input,
+            instance_name_input,
+            mc_dir_input,
+            build_path_input,
+            relocate_input,
+            server_motd_input,
+            server_port_input,
         }
     }
 
@@ -132,6 +172,11 @@ impl LauncherApp {
 
     pub fn refresh_worlds_cache(&mut self) {
         self.cached_worlds = self.service.worlds_for_selected();
+        self.cached_screenshots = self.service.screenshots_for_selected();
+    }
+
+    pub fn refresh_mc_installs_cache(&mut self) {
+        self.detected_mc_installs = self.service.detect_minecraft_installations();
     }
 
     pub fn refresh_storage_cache(&mut self) {
@@ -140,9 +185,13 @@ impl LauncherApp {
 
     pub fn refresh_caches_for_route(&mut self) {
         match self.route {
+            Route::Home => self.refresh_mc_installs_cache(),
             Route::Mods => self.refresh_installed_mods_cache(),
             Route::Worlds => self.refresh_worlds_cache(),
-            Route::Settings => self.refresh_storage_cache(),
+            Route::Settings => {
+                self.refresh_storage_cache();
+                self.refresh_mc_installs_cache();
+            }
             _ => {}
         }
     }
@@ -246,6 +295,7 @@ impl LauncherApp {
                                             channel: dl.channel,
                                             installed: true,
                                             prepared: false,
+                                            resources_dir: None,
                                             extras_enabled: engine_done.as_str() == "sunrise",
                                             binary_path: Some(dl.binary_path.clone()),
                                             download_url: Some(dl.download_url.clone()),
@@ -326,12 +376,13 @@ impl LauncherApp {
         if self.is_searching_modrinth {
             return;
         }
+        let query = self.mods_search_input.read(cx).value().to_string();
         self.is_searching_modrinth = true;
         self.set_status("Searching Modrinth over verified HTTPS...", cx);
 
         let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<ModEntry>, String>>();
         std::thread::spawn(move || {
-            let outcome = launcher_core::net::search_modrinth_packs("", kind, &engine)
+            let outcome = launcher_core::net::search_modrinth_packs(&query, kind, &engine)
                 .map_err(|e| e.to_string());
             let _ = tx.send(outcome);
         });
@@ -365,6 +416,228 @@ impl LauncherApp {
                         let _ = this.update(cx, |app, cx| {
                             app.is_searching_modrinth = false;
                             app.set_status("Modrinth search worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Fetches live Sunrise mod registry entries on a background OS thread.
+    pub fn start_background_sunrise_registry(
+        &mut self,
+        engine: EngineId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_searching_modrinth {
+            return;
+        }
+        self.is_searching_modrinth = true;
+        self.set_status("Fetching live Sunrise Mod Registry...", cx);
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<ModEntry>, String>>();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::net::fetch_sunrise_mod_registry(&engine)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_searching_modrinth = false;
+                            match result {
+                                Ok(results) => {
+                                    let n = results.len();
+                                    app.live_registry_results = results;
+                                    app.set_status(
+                                        format!("Loaded {n} mod(s) from Sunrise Registry."),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    app.set_status(format!("Sunrise registry fetch failed: {err}"), cx);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, _cx| {
+                            app.is_searching_modrinth = false;
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Downloads and installs a mod or pack into the selected instance on a background thread.
+    pub fn start_background_mod_install(&mut self, entry: ModEntry, cx: &mut Context<Self>) {
+        if self.is_installing_mod {
+            self.set_status("A mod/pack installation is already in progress...", cx);
+            return;
+        }
+        let Some(instance) = self.service.selected_instance().cloned() else {
+            self.set_status("No instance selected.", cx);
+            return;
+        };
+        self.is_installing_mod = true;
+        let mod_name = entry.name.clone();
+        self.set_status(format!("Installing '{mod_name}'..."), cx);
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<ModEntry, String>>();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::net::install_mod_entry(
+                &entry,
+                &instance.game_dir,
+                &instance.engine,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_installing_mod = false;
+                            match result {
+                                Ok(installed) => {
+                                    app.refresh_installed_mods_cache();
+                                    app.refresh_storage_cache();
+                                    app.set_status(
+                                        format!("Installed '{}'!", installed.name),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => app.set_status(format!("Install failed: {err}"), cx),
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_installing_mod = false;
+                            app.set_status("Mod install worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Runs `sunrise-prepare` against a real Minecraft installation on a background OS thread.
+    pub fn start_background_prepare(
+        &mut self,
+        minecraft_dir: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_preparing {
+            self.set_status("Resource preparation is already in progress...", cx);
+            return;
+        }
+        let Some(instance) = self.service.selected_instance().cloned() else {
+            self.set_status("No instance selected.", cx);
+            return;
+        };
+        let Some(build) = self.service.resolve_build_for_instance(&instance) else {
+            self.set_status(
+                format!("No build installed for {}. Download or import one first.", instance.engine),
+                cx,
+            );
+            return;
+        };
+        let Some(client_binary) = build.binary_path.clone() else {
+            self.set_status("Selected build has no client binary on disk.", cx);
+            return;
+        };
+
+        self.is_preparing = true;
+        self.set_status("Preparing engine resources from Minecraft installation...", cx);
+
+        let mc_dir = minecraft_dir.or_else(|| self.service.settings.minecraft_install_dir.clone());
+        let data_root = self.service.data_root();
+        let console = std::sync::Arc::clone(&self.service.console);
+        let engine = build.engine.clone();
+        let version = build.version.clone();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<std::path::PathBuf, String>>();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::mc_install::prepare_engine_resources(
+                &client_binary,
+                &engine,
+                &version,
+                mc_dir.as_deref(),
+                None,
+                None,
+                &data_root,
+                console,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        let build_engine = build.engine.clone();
+        let build_version = build.version.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_preparing = false;
+                            match result {
+                                Ok(out_dir) => {
+                                    if let Some(b) = app
+                                        .service
+                                        .builds
+                                        .builds
+                                        .iter_mut()
+                                        .find(|b| b.engine == build_engine && b.version == build_version)
+                                    {
+                                        b.prepared = true;
+                                        b.resources_dir = Some(out_dir.clone());
+                                    }
+                                    let _ = app.service.save_all();
+                                    app.refresh_storage_cache();
+                                    app.set_status(
+                                        format!("Prepared resources at {}", out_dir.display()),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => app.set_status(format!("Prepare failed: {err}"), cx),
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(120))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_preparing = false;
+                            app.set_status("Prepare worker exited unexpectedly.", cx);
                         });
                         break;
                     }

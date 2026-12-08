@@ -189,6 +189,23 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Opens a local directory or file in the OS file manager without invoking a shell.
+pub fn open_path_in_file_manager(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
+
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open").arg(path).spawn();
+
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(path).spawn();
+
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer").arg(path).spawn();
+
+    status.map_err(|e| anyhow::anyhow!("Failed to open '{}': {e}", path.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

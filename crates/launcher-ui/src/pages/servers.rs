@@ -208,6 +208,54 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 ),
                             ))
                             .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(rem(0.5))
+                                    .child(
+                                        div().w(px(240.0)).child(
+                                            TextField::new("srv-motd-field", &app.server_motd_input)
+                                                .variant(TextFieldVariant::Outlined)
+                                                .placeholder(format!("MOTD ({})", srv.settings.motd)),
+                                        ),
+                                    )
+                                    .child(
+                                        div().w(px(120.0)).child(
+                                            TextField::new("srv-port-field", &app.server_port_input)
+                                                .variant(TextFieldVariant::Outlined)
+                                                .placeholder(format!("Port ({})", srv.settings.port)),
+                                        ),
+                                    )
+                                    .child(
+                                        MaterialButton::new("srv-save-settings-btn")
+                                            .variant(ButtonVariant::Tonal)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let motd_val = this.server_motd_input.read(cx).value().trim().to_string();
+                                                let port_val = this.server_port_input.read(cx).value().trim().to_string();
+                                                if let Some(s) = this.service.servers.servers.get_mut(selected_idx) {
+                                                    if !motd_val.is_empty() {
+                                                        s.settings.motd = motd_val;
+                                                    }
+                                                    if !port_val.is_empty() {
+                                                        match port_val.parse::<u16>() {
+                                                            Ok(p) if p > 0 => s.settings.port = p,
+                                                            _ => {
+                                                                this.set_status("Invalid port number.", cx);
+                                                                return;
+                                                            }
+                                                        }
+                                                    }
+                                                    let _ = s.write_config_files();
+                                                    let _ = this.service.save_all();
+                                                    this.set_status("Saved server settings & server.toml.", cx);
+                                                }
+                                            }))
+                                            .child("Save Settings"),
+                                    ),
+                            )
+                            .child(
                                 MaterialSwitch::new("srv-opt-online-mode", "Online Mode (Microsoft Account Check)")
                                     .show_label(true)
                                     .checked(srv.settings.online_mode)
@@ -257,33 +305,58 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             ),
                     )
                     .into_any_element(),
-                "backups" => MaterialCard::new(format!("srv-backups-{}", srv.id), CardVariant::Outlined)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(rem(0.5))
-                            .p(rem(1.0))
-                            .child(section_title("srv-backups-title", format!("Backups — {}", srv.name)))
-                            .when(srv.backups.is_empty(), |el| {
-                                el.child(supporting_info(
-                                    "srv-backups-empty",
-                                    format!(
-                                        "No server backups recorded yet (retention: keep {} backup(s)).",
-                                        srv.settings.backups_to_keep
-                                    ),
-                                ))
-                            })
-                            .children(srv.backups.iter().enumerate().map(|(bidx, b)| {
-                                ListItem::new(format!("srv-bkp-{bidx}-{}", b.filename), b.filename.clone())
-                                    .supporting(format!(
-                                        "{} • {}",
-                                        format_bytes(b.size_bytes),
-                                        b.created_at.format("%Y-%m-%d %H:%M UTC")
+                "backups" => {
+                    let srv_id_backup = srv.id.clone();
+                    MaterialCard::new(format!("srv-backups-{}", srv.id), CardVariant::Outlined)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(rem(0.5))
+                                .p(rem(1.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(section_title("srv-backups-title", format!("Backups — {}", srv.name)))
+                                        .child(
+                                            MaterialButton::new(format!("srv-create-backup-{}", srv.id))
+                                                .variant(ButtonVariant::Tonal)
+                                                .button_size(ButtonSize::Small)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match this.service.backup_server(&srv_id_backup) {
+                                                        Ok(b) => {
+                                                            this.refresh_storage_cache();
+                                                            this.set_status(format!("Created backup {}", b.filename), cx);
+                                                        }
+                                                        Err(e) => this.set_status(format!("Backup failed: {e}"), cx),
+                                                    }
+                                                }))
+                                                .child("Create Backup"),
+                                        ),
+                                )
+                                .when(srv.backups.is_empty(), |el| {
+                                    el.child(supporting_info(
+                                        "srv-backups-empty",
+                                        format!(
+                                            "No server backups recorded yet (retention: keep {} backup(s)).",
+                                            srv.settings.backups_to_keep
+                                        ),
                                     ))
-                            })),
-                    )
-                    .into_any_element(),
+                                })
+                                .children(srv.backups.iter().enumerate().map(|(bidx, b)| {
+                                    ListItem::new(format!("srv-bkp-{bidx}-{}", b.filename), b.filename.clone())
+                                        .supporting(format!(
+                                            "{} • {}",
+                                            format_bytes(b.size_bytes),
+                                            b.created_at.format("%Y-%m-%d %H:%M UTC")
+                                        ))
+                                })),
+                        )
+                        .into_any_element()
+                }
                 _ => MaterialCard::new(format!("srv-card-{}", srv.id), CardVariant::Elevated)
                     .child(
                         div()

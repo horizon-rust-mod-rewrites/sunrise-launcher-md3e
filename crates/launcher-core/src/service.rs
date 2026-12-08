@@ -408,6 +408,7 @@ impl LauncherService {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", srv.engine))?;
 
+        srv.write_config_files()?;
         let cmd = adapter.build_server_command(&srv.server_dir, &build, srv.settings.port)?;
         let proc = RunningProcess::spawn(server_id, &cmd, Arc::clone(&self.console))?;
         self.active_servers.insert(server_id.to_string(), proc);
@@ -528,6 +529,182 @@ impl LauncherService {
             }
         }
         results
+    }
+
+    pub fn detect_minecraft_installations(&self) -> Vec<crate::mc_install::DetectedMinecraftInstall> {
+        crate::mc_install::detect_minecraft_installations(
+            self.settings.minecraft_install_dir.as_deref(),
+        )
+    }
+
+    pub fn prepare_selected_instance_resources(
+        &mut self,
+        minecraft_dir: Option<&std::path::Path>,
+        server_jar: Option<&std::path::Path>,
+    ) -> Result<PathBuf> {
+        let instance = self
+            .instances
+            .selected()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+        let build = self
+            .resolve_build_for_instance(&instance)
+            .ok_or_else(|| anyhow::anyhow!("No build installed for engine {}", instance.engine))?;
+        let client_binary = build.binary_path.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Build {} has no client binary yet. Download or import a release first.",
+                build.version
+            )
+        })?;
+        let mc_dir = minecraft_dir.or(self.settings.minecraft_install_dir.as_deref());
+        let output_dir = crate::mc_install::prepare_engine_resources(
+            &client_binary,
+            &instance.engine,
+            &build.version,
+            mc_dir,
+            server_jar,
+            None,
+            &self.location.root_dir,
+            Arc::clone(&self.console),
+        )?;
+        if let Some(b) = self
+            .builds
+            .builds
+            .iter_mut()
+            .find(|b| b.engine == build.engine && b.version == build.version)
+        {
+            b.prepared = true;
+            b.resources_dir = Some(output_dir.clone());
+        }
+        self.save_all()?;
+        Ok(output_dir)
+    }
+
+    pub fn import_minecraft_into_selected(&mut self, mc_instance_dir: &std::path::Path) -> Result<usize> {
+        let instance = self
+            .instances
+            .selected()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+        let count = crate::mc_install::import_minecraft_content(mc_instance_dir, &instance)?;
+        self.log(
+            LogLevel::Info,
+            "import",
+            format!(
+                "Imported {count} file(s) from {} into '{}'",
+                mc_instance_dir.display(),
+                instance.name
+            ),
+        );
+        Ok(count)
+    }
+
+    pub fn install_mod_into_selected(&mut self, entry: &ModEntry) -> Result<ModEntry> {
+        let instance = self
+            .instances
+            .selected()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+        let installed =
+            crate::net::install_mod_entry(entry, &instance.game_dir, &instance.engine)?;
+        self.log(
+            LogLevel::Info,
+            "mods",
+            format!(
+                "Installed '{}' into '{}'",
+                installed.name, instance.name
+            ),
+        );
+        Ok(installed)
+    }
+
+    pub fn backup_server(&mut self, server_id: &str) -> Result<crate::servers::ServerBackup> {
+        let srv = self
+            .servers
+            .servers
+            .iter_mut()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| anyhow::anyhow!("Server not found: {server_id}"))?;
+        let backup = srv.backup_server()?;
+        self.save_all()?;
+        self.log(
+            LogLevel::Info,
+            "server",
+            format!("Created server backup {}", backup.filename),
+        );
+        Ok(backup)
+    }
+
+    pub fn import_local_build(
+        &mut self,
+        source_path: &std::path::Path,
+        engine: &EngineId,
+    ) -> Result<crate::builds::GameBuild> {
+        let root = self.data_root();
+        let build = self.builds.import_local_build(engine.clone(), source_path, &root)?;
+        self.save_all()?;
+        self.log(
+            LogLevel::Info,
+            "builds",
+            format!("Imported local build {} for {}", build.version, build.engine),
+        );
+        Ok(build)
+    }
+
+    pub fn screenshots_for_selected(&self) -> Vec<crate::screenshots::ScreenshotEntry> {
+        self.instances
+            .selected()
+            .map(|inst| crate::screenshots::list_screenshots(&inst.game_dir))
+            .unwrap_or_default()
+    }
+
+    pub fn instance_delete(&mut self, id: &str) -> Result<()> {
+        if self.instances.instances.len() <= 1 {
+            anyhow::bail!("Cannot delete the last remaining instance");
+        }
+        let pos = self
+            .instances
+            .instances
+            .iter()
+            .position(|i| i.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Instance not found: {id}"))?;
+        let removed = self.instances.instances.remove(pos);
+        if removed.game_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&removed.game_dir);
+        }
+        if self.instances.selected_instance_id.as_deref() == Some(id) {
+            self.instances.selected_instance_id =
+                self.instances.instances.first().map(|i| i.id.clone());
+        }
+        self.save_all()?;
+        self.log(
+            LogLevel::Info,
+            "instances",
+            format!("Deleted instance '{}'", removed.name),
+        );
+        Ok(())
+    }
+
+    pub fn instance_rename(&mut self, id: &str, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Instance name cannot be empty");
+        }
+        let inst = self
+            .instances
+            .instances
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Instance not found: {id}"))?;
+        inst.name = trimmed.to_string();
+        let name_copy = inst.name.clone();
+        self.save_all()?;
+        self.log(
+            LogLevel::Info,
+            "instances",
+            format!("Renamed instance to '{name_copy}'"),
+        );
+        Ok(())
     }
 
     pub fn search_live_modrinth(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
