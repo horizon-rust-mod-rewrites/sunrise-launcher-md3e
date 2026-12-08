@@ -93,15 +93,33 @@ pub fn known_minecraft_folders() -> Vec<(&'static str, PathBuf)> {
 }
 
 /// Resolves the shared resource base (holding `versions/`, `libraries/`, `assets/`) for a
-/// picked directory, handling Prism/MultiMC instance subfolders and Dawn Client caches.
+/// picked directory, handling Modrinth App `profiles/`, Prism/MultiMC/GDLauncher `instances/`,
+/// and Dawn Client caches.
 pub fn resolve_minecraft_base(dir: &Path) -> PathBuf {
+    let has_mc_layout = |p: &Path| -> bool {
+        (p.join("libraries").is_dir() && p.join("assets").is_dir())
+            || (p.join("versions").is_dir() && p.join("libraries").is_dir())
+    };
+
     if let Some(root) = dir
         .ancestors()
-        .find(|a| a.file_name() == Some(std::ffi::OsStr::new("instances")))
+        .find(|a| {
+            matches!(
+                a.file_name().and_then(|n| n.to_str()),
+                Some("instances" | "profiles")
+            )
+        })
         .and_then(Path::parent)
-        && (root.join("libraries").is_dir() || root.join("assets").is_dir())
     {
-        return root.to_path_buf();
+        for sub in ["meta", "data", "datastore", "cache/minecraft"] {
+            let candidate = root.join(sub);
+            if has_mc_layout(&candidate) {
+                return candidate;
+            }
+        }
+        if root.join("libraries").is_dir() || root.join("assets").is_dir() {
+            return root.to_path_buf();
+        }
     }
     if let Some(dawn) = dir
         .ancestors()
@@ -114,7 +132,7 @@ pub fn resolve_minecraft_base(dir: &Path) -> PathBuf {
     }
     for sub in ["meta", "data", "datastore", "cache/minecraft"] {
         let candidate = dir.join(sub);
-        if candidate.join("libraries").is_dir() && candidate.join("assets").is_dir() {
+        if has_mc_layout(&candidate) {
             return candidate;
         }
     }
@@ -381,11 +399,22 @@ pub fn prepare_engine_resources(
     }
 
     let mut cmd = Command::new(&preparer);
-    cmd.current_dir(prep_root)
-        .arg("--prepare")
-        .arg("--minecraft-dir")
-        .arg(&mc_source)
-        .arg("--output")
+    cmd.current_dir(prep_root).arg("--prepare");
+
+    if let Some((v_json, c_jar, libs_dir, assets_dir)) = resolve_explicit_prepare_paths(&mc_source) {
+        cmd.arg("--version-json")
+            .arg(&v_json)
+            .arg("--client-jar")
+            .arg(&c_jar)
+            .arg("--libraries-dir")
+            .arg(&libs_dir)
+            .arg("--assets-dir")
+            .arg(&assets_dir);
+    } else {
+        cmd.arg("--minecraft-dir").arg(&mc_source);
+    }
+
+    cmd.arg("--output")
         .arg(&output_dir)
         .arg("--complete")
         .arg("--progress")
@@ -503,6 +532,48 @@ fn copy_dir_skip_symlinks(src: &Path, dst: &Path) -> Result<usize> {
     Ok(count)
 }
 
+fn resolve_explicit_prepare_paths(mc_source: &Path) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    // Standard Official / Modrinth `meta/` layout has `versions/<ver>/<ver>.json` — `--minecraft-dir` works directly.
+    if mc_source.join("versions").is_dir() {
+        return None;
+    }
+
+    let libs_dir = mc_source.join("libraries");
+    let assets_dir = mc_source.join("assets");
+    if !libs_dir.is_dir() || !assets_dir.is_dir() {
+        return None;
+    }
+
+    // Prism Launcher / MultiMC layout: `meta/net.minecraft/<ver>.json` + `libraries/com/mojang/minecraft/<ver>/minecraft-<ver>-client.jar`
+    let meta_mc = mc_source.join("meta/net.minecraft");
+    if let Ok(entries) = std::fs::read_dir(&meta_mc) {
+        let mut candidates: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json")
+                && let Some(ver) = p.file_stem().and_then(|s| s.to_str())
+            {
+                let jar = libs_dir.join(format!(
+                    "com/mojang/minecraft/{ver}/minecraft-{ver}-client.jar"
+                ));
+                if jar.is_file() {
+                    candidates.push((ver.to_string(), p, jar));
+                }
+            }
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, json, jar)) = candidates
+            .iter()
+            .find(|(v, _, _)| v == "26.3")
+            .or_else(|| candidates.last())
+        {
+            return Some((json.clone(), jar.clone(), libs_dir, assets_dir));
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +601,7 @@ mod tests {
         assert!(detected.has_libraries);
         assert!(detected.versions.contains(&"26.3".to_string()));
         assert_eq!(detected.client_jars.len(), 1);
+        assert!(resolve_explicit_prepare_paths(&detected.root_dir).is_some());
 
         let inst = Instance::new("Target", "Default", EngineId::new("sunrise"), &dir);
         std::fs::write(prism_inst.join("options.txt"), "fov:90").unwrap();
@@ -538,6 +610,32 @@ mod tests {
         assert_eq!(copied, 2);
         assert!(inst.game_dir.join("options.txt").exists());
         assert!(inst.game_dir.join("saves/World1/level.dat").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_modrinth_profile_to_meta_dir() {
+        let dir = std::env::temp_dir().join(format!("sunrise-modrinth-test-{}", uuid::Uuid::new_v4()));
+        let modrinth_root = dir.join("ModrinthApp");
+        let profile_dir = modrinth_root.join("profiles/Vanilla 26.3");
+        let meta_dir = modrinth_root.join("meta");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        std::fs::create_dir_all(meta_dir.join("assets/indexes")).unwrap();
+        std::fs::create_dir_all(meta_dir.join("assets/objects")).unwrap();
+        std::fs::create_dir_all(meta_dir.join("libraries")).unwrap();
+        std::fs::create_dir_all(meta_dir.join("versions/26.3")).unwrap();
+        std::fs::write(meta_dir.join("versions/26.3/26.3.json"), "{}").unwrap();
+        std::fs::write(meta_dir.join("versions/26.3/26.3.jar"), b"jar").unwrap();
+
+        let resolved = resolve_minecraft_base(&profile_dir);
+        assert_eq!(resolved, meta_dir);
+
+        let detected = inspect_minecraft_dir(&profile_dir, "Modrinth App").expect("should detect Modrinth");
+        assert_eq!(detected.root_dir, meta_dir);
+        assert!(detected.is_complete_source());
+        assert!(detected.versions.contains(&"26.3".to_string()));
+        assert!(resolve_explicit_prepare_paths(&detected.root_dir).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
