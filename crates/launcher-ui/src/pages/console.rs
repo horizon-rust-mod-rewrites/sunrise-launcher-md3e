@@ -12,6 +12,12 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .map(|buf| (buf.lines.clone(), buf.follow))
         .unwrap_or_default();
 
+    let display_lines: Vec<_> = if follow {
+        lines.into_iter().rev().take(200).collect()
+    } else {
+        lines.into_iter().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect()
+    };
+
     div()
         .flex()
         .flex_col()
@@ -41,26 +47,45 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 })),
                         )
                         .child(
+                            MaterialButton::new("console-clear-btn")
+                                .variant(ButtonVariant::Outlined)
+                                .button_size(ButtonSize::Small)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut buf) = this.service.console.lock() {
+                                        buf.clear();
+                                    }
+                                    this.set_status("Cleared console buffer.", cx);
+                                }))
+                                .child("Clear"),
+                        )
+                        .child(
                             MaterialButton::new("console-share-mclogs")
                                 .variant(ButtonVariant::Tonal)
                                 .button_size(ButtonSize::Small)
+                                .disabled(app.is_uploading_log)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    match this.service.share_scrubbed_log() {
-                                        Ok(url) => this.set_status(
-                                            format!("Uploaded scrubbed log to verified link: {url}"),
-                                            cx,
-                                        ),
-                                        Err(err) => this.set_status(format!("Upload failed: {err}"), cx),
-                                    }
+                                    this.start_background_log_upload(cx);
                                 }))
-                                .child("Share Scrubbed Log (mclo.gs)"),
+                                .child(if app.is_uploading_log {
+                                    "Uploading..."
+                                } else {
+                                    "Share Scrubbed Log (mclo.gs)"
+                                }),
                         ),
                 ),
         )
+        .child(supporting_info(
+            "console-order-info",
+            if follow {
+                "Follow ON — showing newest lines at the top"
+            } else {
+                "Follow OFF — showing chronological order (last 200 lines)"
+            },
+        ))
         .child(
             MaterialCard::new("console-output-card", CardVariant::Filled).child(
                 div().flex().flex_col().gap(rem(0.25)).p(rem(1.0)).children(
-                    lines.into_iter().rev().take(200).rev().map(|line| {
+                    display_lines.into_iter().map(|line| {
                         div().text_sm().child(format!(
                             "[{}] [{:?}] [{}] {}",
                             line.timestamp.format("%H:%M:%S"),

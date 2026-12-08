@@ -33,6 +33,10 @@ impl LogBuffer {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
     pub fn push(&mut self, level: LogLevel, source: impl Into<String>, message: impl Into<String>) {
         self.lines.push(LogLine {
             timestamp: Utc::now(),
@@ -74,8 +78,7 @@ impl LogBuffer {
         let mut out = String::new();
         for line in &self.lines {
             let mut text = format!(
-                "[{}] [{:?}] [{}] {}
-",
+                "[{}] [{:?}] [{}] {}\n",
                 line.timestamp.format("%H:%M:%S"),
                 line.level,
                 line.source,
@@ -84,7 +87,7 @@ impl LogBuffer {
             if !home.is_empty() {
                 text = text.replace(&home, "<HOME>");
             }
-            if !os_user.is_empty() {
+            if os_user.len() >= 3 {
                 text = text.replace(&os_user, "<USER>");
             }
             for name in player_names {

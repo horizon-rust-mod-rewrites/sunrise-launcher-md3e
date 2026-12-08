@@ -124,7 +124,7 @@ impl EngineAdapter for HorizonEngine {
         let program = build
             .binary_path
             .clone()
-            .unwrap_or_else(|| PathBuf::from("horizon-client"));
+            .unwrap_or_else(|| PathBuf::from(exe_name("horizon-client")));
 
         let mut args = vec![
             "--game-dir".into(),
@@ -158,11 +158,12 @@ impl EngineAdapter for HorizonEngine {
         build: &GameBuild,
         port: u16,
     ) -> Result<LaunchCommand> {
+        let server_exe = exe_name("horizon-server");
         let program = build
             .binary_path
             .as_ref()
-            .and_then(|p| p.parent().map(|dir| dir.join("horizon-server")))
-            .unwrap_or_else(|| PathBuf::from("horizon-server"));
+            .and_then(|p| p.parent().map(|dir| dir.join(&server_exe)))
+            .unwrap_or_else(|| PathBuf::from(server_exe));
 
         Ok(LaunchCommand {
             program,
@@ -178,6 +179,14 @@ impl EngineAdapter for HorizonEngine {
             pre_launch_command: None,
             wrapper_command: None,
         })
+    }
+}
+
+fn exe_name(base: &str) -> String {
+    if cfg!(target_os = "windows") {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
     }
 }
 

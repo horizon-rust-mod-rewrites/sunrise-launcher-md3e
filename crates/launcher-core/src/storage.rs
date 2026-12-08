@@ -11,10 +11,10 @@ pub struct DataLocation {
 
 impl DataLocation {
     pub fn default_root() -> PathBuf {
-        if let Ok(override_path) = std::env::var("SUNRISE_LAUNCHER_HOME") {
-            if !override_path.trim().is_empty() {
-                return PathBuf::from(override_path);
-            }
+        if let Ok(override_path) = std::env::var("SUNRISE_LAUNCHER_HOME")
+            && !override_path.trim().is_empty()
+        {
+            return PathBuf::from(override_path);
         }
         dirs::data_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -22,10 +22,10 @@ impl DataLocation {
     }
 
     pub fn pointer_file() -> PathBuf {
-        if let Ok(p) = std::env::var("SUNRISE_LAUNCHER_LOCATION_FILE") {
-            if !p.trim().is_empty() {
-                return PathBuf::from(p);
-            }
+        if let Ok(p) = std::env::var("SUNRISE_LAUNCHER_LOCATION_FILE")
+            && !p.trim().is_empty()
+        {
+            return PathBuf::from(p);
         }
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -35,10 +35,10 @@ impl DataLocation {
 
     pub fn resolve() -> Self {
         let pointer = Self::pointer_file();
-        if let Ok(raw) = std::fs::read_to_string(&pointer) {
-            if let Ok(loc) = serde_json::from_str::<Self>(&raw) {
-                return loc;
-            }
+        if let Ok(raw) = std::fs::read_to_string(&pointer)
+            && let Ok(loc) = serde_json::from_str::<Self>(&raw)
+        {
+            return loc;
         }
         Self {
             root_dir: Self::default_root(),
@@ -46,6 +46,15 @@ impl DataLocation {
     }
 
     pub fn relocate_to(&mut self, new_root: &Path) -> Result<()> {
+        let current_norm = normalize_against_existing(&self.root_dir);
+        let dest_norm = normalize_against_existing(new_root);
+        if dest_norm == current_norm || dest_norm.starts_with(&current_norm) {
+            anyhow::bail!(
+                "Cannot relocate data folder '{}' into itself or a subdirectory '{}'",
+                self.root_dir.display(),
+                new_root.display()
+            );
+        }
         if new_root.exists() && std::fs::read_dir(new_root)?.next().is_some() {
             anyhow::bail!("Destination folder must be empty before relocation");
         }
@@ -61,6 +70,35 @@ impl DataLocation {
         std::fs::write(pointer, serde_json::to_string_pretty(self)?)?;
         Ok(())
     }
+}
+
+fn normalize_against_existing(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -118,9 +156,13 @@ fn folder_bytes(path: &Path) -> u64 {
     entries
         .flatten()
         .map(|e| {
-            let p = e.path();
-            if p.is_dir() {
-                folder_bytes(&p)
+            let Ok(ft) = e.file_type() else {
+                return 0;
+            };
+            if ft.is_symlink() {
+                0
+            } else if ft.is_dir() {
+                folder_bytes(&e.path())
             } else {
                 e.metadata().map(|m| m.len()).unwrap_or(0)
             }
@@ -132,13 +174,34 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let target = dst.join(entry.file_name());
-        if p.is_dir() {
+        if ft.is_dir() {
             copy_recursive(&p, &target)?;
-        } else {
+        } else if ft.is_file() {
             std::fs::copy(&p, &target)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relocate_to_rejects_self_or_subdirectory() {
+        let dir = std::env::temp_dir().join(format!("sunrise-reloc-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut loc = DataLocation {
+            root_dir: dir.clone(),
+        };
+        assert!(loc.relocate_to(&dir).is_err());
+        assert!(loc.relocate_to(&dir.join("sub")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

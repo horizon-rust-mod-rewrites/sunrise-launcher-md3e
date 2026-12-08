@@ -177,10 +177,10 @@ impl InstanceStore {
 
     pub fn selected_mut(&mut self) -> Option<&mut Instance> {
         let id = self.selected_instance_id.clone();
-        if let Some(id) = id {
-            if let Some(pos) = self.instances.iter().position(|i| i.id == id) {
-                return self.instances.get_mut(pos);
-            }
+        if let Some(id) = id
+            && let Some(pos) = self.instances.iter().position(|i| i.id == id)
+        {
+            return self.instances.get_mut(pos);
         }
         self.instances.first_mut()
     }

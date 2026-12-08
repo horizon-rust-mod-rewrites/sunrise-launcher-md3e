@@ -142,31 +142,37 @@ impl EngineAdapter for SunriseEngine {
         let program = build
             .binary_path
             .clone()
-            .unwrap_or_else(|| PathBuf::from("sunrise-client"));
+            .unwrap_or_else(|| PathBuf::from(exe_name("sunrise-client")));
 
-        let mut args = vec![
+        let mut args = Vec::new();
+        if let Some(resources_dir) = program
+            .parent()
+            .map(|p| p.join("resources"))
+            .filter(|p| p.is_dir())
+        {
+            args.push("--resources".into());
+            args.push(resources_dir.to_string_lossy().to_string());
+        }
+
+        let game_dir_str = instance.game_dir.to_string_lossy().to_string();
+        args.extend([
             "--game-dir".into(),
-            instance.game_dir.to_string_lossy().to_string(),
-            "--offline".into(),
-            "--username".into(),
+            game_dir_str.clone(),
+            "--home".into(),
+            game_dir_str.clone(),
+            "--name".into(),
             profile.username.clone(),
-            "--uuid".into(),
-            profile.offline_uuid.to_string(),
-        ];
+        ]);
 
-        if options.sunrise_extras {
-            args.push("--sunrise-extras".into());
-        }
-        if let Some(skin) = &profile.active_skin {
-            args.push("--skin".into());
-            args.push(skin.to_string_lossy().to_string());
-        }
         if let Some(world) = world_to_join {
-            args.push("--quick-play-singleplayer".into());
+            args.push("--quickPlaySingleplayer".into());
             args.push(world.to_string());
         }
 
-        let (env, wrapper_command) = options.resolved_env_and_wrapper();
+        let (mut env, wrapper_command) = options.resolved_env_and_wrapper();
+        env.entry("SUNRISE_HOME".into())
+            .or_insert(game_dir_str);
+
         Ok(LaunchCommand {
             program,
             args,
@@ -181,30 +187,39 @@ impl EngineAdapter for SunriseEngine {
         &self,
         server_dir: &Path,
         build: &GameBuild,
-        port: u16,
+        _port: u16,
     ) -> Result<LaunchCommand> {
+        let server_exe = exe_name("sunrise-server");
         let program = build
             .binary_path
             .as_ref()
-            .and_then(|p| p.parent().map(|dir| dir.join("sunrise-server")))
-            .unwrap_or_else(|| PathBuf::from("sunrise-server"));
+            .and_then(|p| p.parent().map(|dir| dir.join(&server_exe)))
+            .unwrap_or_else(|| PathBuf::from(server_exe));
+
+        let server_dir_str = server_dir.to_string_lossy().to_string();
+        let mut env = HashMap::new();
+        env.insert("SUNRISE_HOME".into(), server_dir_str.clone());
 
         Ok(LaunchCommand {
             program,
             args: vec![
-                "start".into(),
                 "--dir".into(),
-                server_dir.to_string_lossy().to_string(),
-                "--port".into(),
-                port.to_string(),
-                "--online-mode".into(),
-                "false".into(),
+                server_dir_str,
+                "run".into(),
             ],
-            env: HashMap::new(),
+            env,
             working_dir: server_dir.to_path_buf(),
             pre_launch_command: None,
             wrapper_command: None,
         })
+    }
+}
+
+fn exe_name(base: &str) -> String {
+    if cfg!(target_os = "windows") {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
     }
 }
 
@@ -347,10 +362,34 @@ mod tests {
         let instance = Instance::new("Test", "Default", engine.id(), Path::new("/tmp/s"));
         let profile = LocalProfile::new("Capy");
         let cmd = engine
-            .build_client_command(&instance, build, &profile, &instance.launch_options, None)
+            .build_client_command(&instance, build, &profile, &instance.launch_options, Some("MyWorld"))
             .unwrap();
-        assert!(cmd.args.contains(&"--offline".to_string()));
+        assert!(cmd.args.contains(&"--game-dir".to_string()));
+        assert!(cmd.args.contains(&"--home".to_string()));
+        assert!(cmd.args.contains(&"--name".to_string()));
         assert!(cmd.args.contains(&"Capy".to_string()));
+        assert!(cmd.args.contains(&"--quickPlaySingleplayer".to_string()));
+        assert!(cmd.args.contains(&"MyWorld".to_string()));
+        for forbidden in [
+            "--offline",
+            "--username",
+            "--uuid",
+            "--sunrise-extras",
+            "--skin",
+            "--quick-play-singleplayer",
+        ] {
+            assert!(!cmd.args.contains(&forbidden.to_string()), "unexpected flag {forbidden}");
+        }
         assert!(!cmd.args.iter().any(|a| a.contains("token")));
+    }
+
+    #[test]
+    fn builds_valid_sunrise_server_command() {
+        let engine = SunriseEngine::new();
+        let build = &engine.default_builds()[0];
+        let cmd = engine
+            .build_server_command(Path::new("/tmp/srv"), build, 25565)
+            .unwrap();
+        assert_eq!(cmd.args, vec!["--dir", "/tmp/srv", "run"]);
     }
 }

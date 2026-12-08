@@ -7,17 +7,69 @@ use crate::engine::EngineId;
 use crate::mods::{ModEntry, ModKind};
 use crate::security::{sha256_file, verify_safe_url, verify_sha256, verify_sha512};
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use url::Url;
 
 const USER_AGENT: &str = "sunrise-launcher-md3e/0.1.0 (+https://github.com/horizon-rust-mod-rewrites/sunrise-launcher-md3e)";
+const MAX_REDIRECT_HOPS: usize = 5;
+
+#[derive(Clone, Debug)]
+pub struct DownloadedBuild {
+    pub version: String,
+    pub channel: BuildChannel,
+    pub binary_path: PathBuf,
+    pub sha256: String,
+    pub download_url: String,
+}
+
+fn safe_http_agent(read_timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(read_timeout_secs))
+        .build()
+}
+
+fn safe_get(url: &str, accept: Option<&str>, read_timeout_secs: u64) -> Result<ureq::Response> {
+    let agent = safe_http_agent(read_timeout_secs);
+    let mut current = verify_safe_url(url)?;
+
+    for _ in 0..=MAX_REDIRECT_HOPS {
+        let mut req = agent.get(current.as_str()).set("User-Agent", USER_AGENT);
+        if let Some(acc) = accept {
+            req = req.set("Accept", acc);
+        }
+        let resp = req.call()?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = resp
+                .header("location")
+                .ok_or_else(|| anyhow::anyhow!("Redirect {status} from {current} missing Location header"))?;
+            let next = current
+                .join(location)
+                .map_err(|e| anyhow::anyhow!("Invalid redirect '{location}' from {current}: {e}"))?;
+            current = verify_safe_url(next.as_str())?;
+            continue;
+        }
+        if status >= 300 {
+            bail!("Unexpected HTTP status {status} from {current}");
+        }
+        return Ok(resp);
+    }
+
+    bail!("Exceeded maximum safe redirect hops ({MAX_REDIRECT_HOPS}) starting from {url}");
+}
 
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
     prerelease: bool,
     draft: bool,
+    published_at: Option<DateTime<Utc>>,
     assets: Vec<GhAsset>,
 }
 
@@ -33,24 +85,56 @@ fn is_non_game_release_tag(tag: &str) -> bool {
         || tag.starts_with("sdk-")
         || tag == "mod-tool"
         || tag.starts_with("mod-tool-")
+        || tag.starts_with("verifier@")
+        || tag.starts_with("mixins-tool")
+}
+
+fn is_excluded_asset_name(lower: &str) -> bool {
+    const EXCLUDED_SUBSTRINGS: &[&str] = &[
+        "server",
+        "launcher",
+        "source",
+        "mixins",
+        "verify",
+        "verifier",
+        "tool",
+        "sdk",
+        "api-",
+        "runtime-",
+        "engine-",
+        "sha256",
+    ];
+    EXCLUDED_SUBSTRINGS.iter().any(|s| lower.contains(s))
 }
 
 fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     let candidates: &[&str] = if cfg!(target_os = "windows") {
-        &["windows-x64.zip", "windows-x86_64.zip", "win64.zip", ".zip"]
+        if cfg!(target_arch = "aarch64") {
+            &["windows-arm64.zip", "windows-x64.zip", "windows-x86_64.zip", "win64.zip"]
+        } else {
+            &["windows-x64.zip", "windows-x86_64.zip", "win64.zip"]
+        }
     } else if cfg!(target_os = "macos") {
-        &["macos-arm64.zip", "darwin", ".zip"]
+        if cfg!(target_arch = "aarch64") {
+            &["macos-arm64.zip", "darwin-arm64.zip", "macos-x64.zip", "macos-x86_64.zip"]
+        } else {
+            &["macos-x64.zip", "macos-x86_64.zip", "darwin-x64.zip", "macos-arm64.zip"]
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        &["linux-aarch64.tar.gz", "linux-arm64.tar.gz", "linux-x86_64.tar.gz"]
     } else {
-        &["linux-x86_64.tar.gz", "linux", ".tar.gz"]
+        &[
+            "-linux-x86_64.tar.gz",
+            "linux-x86_64.tar.gz",
+            "linux-musl-x86_64.tar.gz",
+            "linux-x64.tar.gz",
+        ]
     };
 
     for suffix in candidates {
         if let Some(asset) = assets.iter().find(|a| {
             let lower = a.name.to_ascii_lowercase();
-            lower.ends_with(suffix)
-                && !lower.contains("server")
-                && !lower.contains("launcher")
-                && !lower.contains("source")
+            lower.ends_with(suffix) && !is_excluded_asset_name(&lower)
         }) {
             return Some(asset);
         }
@@ -58,16 +142,45 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     None
 }
 
+/// Sanitizes a single path segment (e.g. a release tag or filename) so it cannot traverse directories.
+pub fn sanitize_path_segment(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let trimmed = cleaned.trim_matches(['.', '_']);
+    if trimmed.is_empty() {
+        "item".into()
+    } else {
+        trimmed.into()
+    }
+}
+
+/// Extracts and sanitizes the filename from a URL path, stripping query parameters and fragments.
+pub fn filename_from_url(raw_url: &str) -> String {
+    if let Ok(parsed) = Url::parse(raw_url)
+        && let Some(mut segments) = parsed.path_segments()
+        && let Some(last) = segments.next_back().filter(|s| !s.is_empty())
+    {
+        return sanitize_path_segment(last);
+    }
+    "release-asset.zip".into()
+}
+
 /// Fetches game releases from a GitHub repository (`owner/repo`) over verified HTTPS,
 /// filtering out SDK/mod-tool/launcher tags and picking the current OS platform archive.
 pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<GameBuild>> {
-    let url = format!("https://api.github.com/repos/{owner_repo}/releases?per_page=30");
-    verify_safe_url(&url)?;
-
-    let resp = ureq::get(&url)
-        .set("User-Agent", USER_AGENT)
-        .set("Accept", "application/vnd.github+json")
-        .call()?;
+    let url = format!("https://api.github.com/repos/{owner_repo}/releases?per_page=100");
+    let resp = safe_get(&url, Some("application/vnd.github+json"), 30)?;
 
     let releases: Vec<GhRelease> = resp.into_json()?;
     let mut builds = Vec::new();
@@ -109,11 +222,62 @@ pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<
             binary_path: None,
             download_url: Some(asset.browser_download_url.clone()),
             sha256,
-            published_at: None,
+            published_at: rel.published_at,
         });
     }
 
     Ok(builds)
+}
+
+/// Validates tar archive member paths before extracting so traversal or absolute paths are refused.
+fn validate_tar_entries(archive_path: &Path) -> Result<()> {
+    let output = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(archive_path)
+        .output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "Failed to inspect archive {}: {}",
+            archive_path.display(),
+            err.trim()
+        );
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    for line in listing.lines() {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with('/') || entry.starts_with('\\') {
+            bail!("Refusing tar entry with absolute path: '{entry}'");
+        }
+        for comp in Path::new(entry).components() {
+            if matches!(
+                comp,
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir
+            ) {
+                bail!("Refusing unsafe tar entry path: '{entry}'");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensures executable permission bits are set on Unix for extracted/standalone client binaries.
+pub fn ensure_executable_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map(|m| m.permissions().mode() | 0o111)
+            .unwrap_or(0o755);
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 /// Extracts a downloaded `.zip` or `.tar.gz` release archive into `extract_dir` and locates
@@ -123,13 +287,28 @@ pub fn extract_build_archive(
     extract_dir: &Path,
     engine: &EngineId,
 ) -> Result<PathBuf> {
-    std::fs::create_dir_all(extract_dir)?;
     let name = archive_path
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
-    if name.ends_with(".zip") {
+    let is_zip = name.ends_with(".zip");
+    let is_tar_gz = name.ends_with(".tar.gz") || name.ends_with(".tgz");
+    if !is_zip && !is_tar_gz {
+        ensure_executable_permissions(archive_path);
+        return Ok(archive_path.to_path_buf());
+    }
+
+    if is_tar_gz {
+        validate_tar_entries(archive_path)?;
+    }
+
+    if extract_dir.exists() {
+        std::fs::remove_dir_all(extract_dir)?;
+    }
+    std::fs::create_dir_all(extract_dir)?;
+
+    if is_zip {
         let file = std::fs::File::open(archive_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
         for i in 0..archive.len() {
@@ -155,7 +334,7 @@ pub fn extract_build_archive(
                 }
             }
         }
-    } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+    } else {
         let status = std::process::Command::new("tar")
             .arg("-xzf")
             .arg(archive_path)
@@ -165,18 +344,17 @@ pub fn extract_build_archive(
         if !status.success() {
             bail!("Failed to extract {} with tar", archive_path.display());
         }
-    } else {
-        // Standalone binary
-        return Ok(archive_path.to_path_buf());
     }
 
-    find_client_binary(extract_dir, engine).ok_or_else(|| {
+    let client = find_client_binary(extract_dir, engine).ok_or_else(|| {
         anyhow::anyhow!(
             "Extracted build into {} but could not locate client executable for engine '{}'",
             extract_dir.display(),
             engine
         )
-    })
+    })?;
+    ensure_executable_permissions(&client);
+    Ok(client)
 }
 
 fn find_client_binary(dir: &Path, engine: &EngineId) -> Option<PathBuf> {
@@ -194,10 +372,10 @@ fn find_client_binary(dir: &Path, engine: &EngineId) -> Option<PathBuf> {
             if let Some(found) = find_client_binary(&p, engine) {
                 return Some(found);
             }
-        } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-            if expected_names.iter().any(|n| fname.eq_ignore_ascii_case(n)) {
-                return Some(p);
-            }
+        } else if let Some(fname) = p.file_name().and_then(|s| s.to_str())
+            && expected_names.iter().any(|n| fname.eq_ignore_ascii_case(n))
+        {
+            return Some(p);
         }
     }
     None
@@ -235,9 +413,7 @@ pub fn search_modrinth_packs(query: &str, kind: ModKind, engine: &EngineId) -> R
         .append_pair("facets", &facets)
         .append_pair("limit", "15");
 
-    let resp = ureq::get(parsed.as_str())
-        .set("User-Agent", USER_AGENT)
-        .call()?;
+    let resp = safe_get(parsed.as_str(), None, 30)?;
     let data: ModrinthSearchResp = resp.into_json()?;
 
     Ok(data
@@ -265,46 +441,58 @@ pub fn search_modrinth_packs(query: &str, kind: ModKind, engine: &EngineId) -> R
         .collect())
 }
 
-/// Downloads a file from a verified safe HTTPS URL and validates its SHA-256 and/or SHA-512 hashsum.
-/// If a hashsum check fails, the downloaded file is immediately deleted.
+/// Downloads a file from a verified safe HTTPS URL into a temporary `.part` file, validates
+/// every redirect hop and its SHA-256 and/or SHA-512 hashsum, and atomically moves it to `dest`.
+/// If any check fails, the partial download is immediately deleted.
 pub fn download_verified_file(
     url: &str,
     dest: &Path,
     expected_sha256: Option<&str>,
     expected_sha512: Option<&str>,
 ) -> Result<String> {
-    let safe = verify_safe_url(url)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let resp = ureq::get(safe.as_str())
-        .set("User-Agent", USER_AGENT)
-        .call()?;
+    let part_name = format!(
+        "{}.part",
+        dest.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download")
+    );
+    let part_path = dest.with_file_name(part_name);
 
-    // Verify final URL after any redirects is still on an allowed HTTPS host.
-    verify_safe_url(resp.get_url())?;
-
+    let resp = safe_get(url, None, 120)?;
     let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(dest)?;
-    std::io::copy(&mut reader, &mut file)?;
-    file.flush()?;
+    let mut file = std::fs::File::create(&part_path)?;
+    if let Err(err) = std::io::copy(&mut reader, &mut file).and_then(|_| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err.into());
+    }
     drop(file);
 
-    if let Some(exp256) = expected_sha256 {
-        if let Err(err) = verify_sha256(dest, exp256) {
-            let _ = std::fs::remove_file(dest);
-            return Err(err);
-        }
+    if let Some(exp256) = expected_sha256
+        && let Err(err) = verify_sha256(&part_path, exp256)
+    {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
     }
-    if let Some(exp512) = expected_sha512 {
-        if let Err(err) = verify_sha512(dest, exp512) {
-            let _ = std::fs::remove_file(dest);
-            return Err(err);
-        }
+    if let Some(exp512) = expected_sha512
+        && let Err(err) = verify_sha512(&part_path, exp512)
+    {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(err);
     }
 
-    sha256_file(dest)
+    let digest = sha256_file(&part_path)?;
+    if std::fs::rename(&part_path, dest).is_err() {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        std::fs::rename(&part_path, dest)?;
+    }
+    Ok(digest)
 }
 
 #[derive(Deserialize)]
@@ -316,12 +504,21 @@ struct MclogsResponse {
 
 /// Uploads a scrubbed log string to `https://api.mclo.gs/1/log` and verifies the returned URL.
 pub fn upload_scrubbed_log_to_mclogs(scrubbed_content: &str) -> Result<String> {
+    if scrubbed_content.trim().is_empty() {
+        bail!("Cannot upload an empty console log");
+    }
     let endpoint = "https://api.mclo.gs/1/log";
     verify_safe_url(endpoint)?;
 
-    let resp = ureq::post(endpoint)
+    let agent = safe_http_agent(30);
+    let resp = agent
+        .post(endpoint)
         .set("User-Agent", USER_AGENT)
         .send_form(&[("content", scrubbed_content)])?;
+
+    if resp.status() >= 300 {
+        bail!("Unexpected redirect/status {} from mclo.gs", resp.status());
+    }
 
     let body: MclogsResponse = resp.into_json()?;
     if !body.success {
@@ -339,13 +536,13 @@ pub fn upload_scrubbed_log_to_mclogs(scrubbed_content: &str) -> Result<String> {
 
 /// Standalone, thread-safe helper for background workers: fetches GitHub Releases for an engine,
 /// downloads the matching OS archive over verified HTTPS, validates its SHA-256 digest,
-/// extracts it, and returns `(version, binary_path, sha256)`.
+/// extracts it, and returns [`DownloadedBuild`].
 pub fn download_latest_engine_build(
     repo_url: &str,
     engine: &EngineId,
     preferred_channel: BuildChannel,
     data_root: &Path,
-) -> Result<(String, PathBuf, String)> {
+) -> Result<DownloadedBuild> {
     verify_safe_url(repo_url)?;
     let owner_repo = repo_url
         .trim_start_matches("https://github.com/")
@@ -369,16 +566,8 @@ pub fn download_latest_engine_build(
         .download_url
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("Release '{}' has no download URL", candidate.version))?;
-    let safe_version: String = candidate
-        .version
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let filename = url
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("release-asset.zip");
+    let safe_version = sanitize_path_segment(&candidate.version);
+    let filename = filename_from_url(url);
 
     let build_dir = data_root
         .join("builds")
@@ -388,19 +577,27 @@ pub fn download_latest_engine_build(
 
     let sha256 = download_verified_file(url, &archive_path, candidate.sha256.as_deref(), None)?;
     let bin_path = extract_build_archive(&archive_path, &build_dir.join("extracted"), engine)?;
-    Ok((candidate.version.clone(), bin_path, sha256))
+    Ok(DownloadedBuild {
+        version: candidate.version.clone(),
+        channel: candidate.channel,
+        binary_path: bin_path,
+        sha256,
+        download_url: url.to_string(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn filters_non_game_release_tags() {
         assert!(is_non_game_release_tag("mod-tool"));
+        assert!(is_non_game_release_tag("mod-tool-v2"));
         assert!(is_non_game_release_tag("sdk-814d486a73"));
         assert!(is_non_game_release_tag("launcher@1.4.1"));
+        assert!(is_non_game_release_tag("verifier@1.0.0"));
+        assert!(is_non_game_release_tag("mixins-tool-e59da9094f0c-c4a46bf9564e"));
         assert!(!is_non_game_release_tag("v1.4.1"));
         assert!(!is_non_game_release_tag("dev-2026-12-02-814d486"));
         assert!(!is_non_game_release_tag("nightly-2026-12-07"));
@@ -417,6 +614,16 @@ mod tests {
             GhAsset {
                 name: "sunrise-source.tar.gz".into(),
                 browser_download_url: "https://github.com/sunrise-org/sunrise/releases/download/v1/sunrise-source.tar.gz".into(),
+                digest: None,
+            },
+            GhAsset {
+                name: "horizon-mixins-x86_64-unknown-linux-gnu.tar.gz".into(),
+                browser_download_url: "https://github.com/sunrise-org/sunrise/releases/download/v1/horizon-mixins.tar.gz".into(),
+                digest: None,
+            },
+            GhAsset {
+                name: "sunrise-verify-linux-x86_64".into(),
+                browser_download_url: "https://github.com/sunrise-org/sunrise/releases/download/v1/sunrise-verify-linux-x86_64".into(),
                 digest: None,
             },
             GhAsset {
@@ -439,6 +646,8 @@ mod tests {
         let picked = select_platform_asset(&assets).expect("should select platform asset");
         assert!(!picked.name.contains("server"));
         assert!(!picked.name.contains("source"));
+        assert!(!picked.name.contains("mixins"));
+        assert!(!picked.name.contains("verify"));
         if cfg!(target_os = "windows") {
             assert_eq!(picked.name, "sunrise-windows-x64.zip");
         } else if cfg!(target_os = "macos") {
@@ -446,6 +655,18 @@ mod tests {
         } else {
             assert_eq!(picked.name, "sunrise-linux-x86_64.tar.gz");
         }
+    }
+
+    #[test]
+    fn sanitizes_filename_from_url_and_strips_query() {
+        assert_eq!(
+            filename_from_url("https://github.com/sunrise-org/sunrise/releases/download/nightly/sunrise-linux-x86_64.tar.gz?sig=abc&foo=bar"),
+            "sunrise-linux-x86_64.tar.gz"
+        );
+        let sanitized = sanitize_path_segment("../../evil/tag");
+        assert_eq!(sanitized, "evil_tag");
+        assert!(!sanitized.contains(".."));
+        assert_eq!(sanitize_path_segment("..."), "item");
     }
 
     #[test]

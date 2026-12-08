@@ -152,7 +152,45 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
             if run {
                 service.launch_instance(&target_id, world.as_deref())?;
-                println!("Launched instance '{target_id}'.");
+                println!("Launched instance '{target_id}'. Waiting for exit...");
+                let mut printed_lines = 0usize;
+                loop {
+                    if let Ok(buf) = service.console.lock() {
+                        while printed_lines < buf.lines.len() {
+                            let l = &buf.lines[printed_lines];
+                            println!(
+                                "[{}] [{}] {}",
+                                l.timestamp.format("%H:%M:%S"),
+                                l.source,
+                                l.message
+                            );
+                            printed_lines += 1;
+                        }
+                    }
+                    if let Some((_, code, elapsed)) = service.poll_active_game() {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        if let Ok(buf) = service.console.lock() {
+                            while printed_lines < buf.lines.len() {
+                                let l = &buf.lines[printed_lines];
+                                println!(
+                                    "[{}] [{}] {}",
+                                    l.timestamp.format("%H:%M:%S"),
+                                    l.source,
+                                    l.message
+                                );
+                                printed_lines += 1;
+                            }
+                        }
+                        if code != Some(0) {
+                            anyhow::bail!(
+                                "Instance '{target_id}' exited with code {code:?} after {elapsed}s"
+                            );
+                        }
+                        println!("Instance '{target_id}' exited normally after {elapsed}s.");
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             } else {
                 let cmd = service.prepare_launch_command(&target_id, world.as_deref())?;
                 println!("Program: {}", cmd.program.display());
@@ -164,7 +202,8 @@ fn main() -> Result<()> {
         }
         Commands::RefreshReleases { engine } => {
             let count = service.refresh_engine_releases(&EngineId::new(engine))?;
-            println!("Fetched {count} release(s) over verified HTTPS.");
+            service.save_all()?;
+            println!("Fetched and saved {count} release(s) over verified HTTPS.");
         }
         Commands::VerifyHash { file, expected } => {
             if let Some(exp) = expected {
@@ -236,7 +275,20 @@ fn main() -> Result<()> {
                 engine,
                 group,
             } => {
-                let inst = Instance::new(name, group, EngineId::new(engine), &service.data_root());
+                let engine_id = EngineId::new(&engine);
+                if service.engines.get(&engine_id).is_none() {
+                    let known: Vec<String> = service
+                        .engines
+                        .list()
+                        .iter()
+                        .map(|e| e.id().to_string())
+                        .collect();
+                    anyhow::bail!(
+                        "Unknown engine '{engine}'. Registered engines: {}",
+                        known.join(", ")
+                    );
+                }
+                let inst = Instance::new(name, group, engine_id, &service.data_root());
                 std::fs::create_dir_all(&inst.game_dir)?;
                 println!("Created instance '{}' ({})", inst.name, inst.id);
                 service.instances.instances.push(inst);

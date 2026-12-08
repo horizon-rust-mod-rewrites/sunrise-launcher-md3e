@@ -4,7 +4,7 @@ use crate::app::LauncherApp;
 use gpui::{prelude::*, *};
 use gpui_kit_material::prelude::*;
 use launcher_core::engine::EngineId;
-use launcher_core::mods::ModKind;
+use launcher_core::mods::{ModKind, toggle_installed_mod};
 
 pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElement {
     let active_engine = app
@@ -21,6 +21,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         TabItem::new("datapacks", "Data Packs"),
     ];
 
+    let is_installed_tab = app.mods_tab == "installed";
     let is_modrinth_tab = matches!(
         app.mods_tab.as_str(),
         "resourcepacks" | "shaderpacks" | "datapacks"
@@ -35,11 +36,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         app.live_modrinth_results.clone()
     } else {
         match app.mods_tab.as_str() {
-            "installed" => app
-                .service
-                .selected_instance()
-                .map(|inst| app.service.installed_mods(inst, ModKind::NativeMod))
-                .unwrap_or_default(),
+            "installed" => app.cached_installed_mods.clone(),
             "resourcepacks" => app
                 .service
                 .discover_mods("", ModKind::ResourcePack, &active_engine),
@@ -71,6 +68,9 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                 .on_change(cx.listener(|this, val: &SharedString, _, cx| {
                     this.mods_tab = val.to_string();
                     this.live_modrinth_results.clear();
+                    if this.mods_tab == "installed" {
+                        this.refresh_installed_mods_cache();
+                    }
                     cx.notify();
                 })),
         )
@@ -85,40 +85,64 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     "Engine '{}' • All links verified against HTTPS allowlist • SHA-256 hashsum & VirusTotal scan enabled",
                     active_engine
                 )))
+                .when(is_installed_tab, |el| {
+                    el.child(
+                        MaterialButton::new("refresh-installed-mods-btn")
+                            .variant(ButtonVariant::Tonal)
+                            .button_size(ButtonSize::Small)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_installed_mods_cache();
+                                this.set_status("Refreshed installed mods & packs.", cx);
+                            }))
+                            .child("Refresh"),
+                    )
+                })
                 .when(is_modrinth_tab, |el| {
                     el.child(
                         MaterialButton::new("fetch-modrinth-live-btn")
                             .variant(ButtonVariant::Tonal)
                             .button_size(ButtonSize::Small)
+                            .disabled(app.is_searching_modrinth)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                match this.service.search_live_modrinth("", modrinth_kind, &engine_for_modrinth) {
-                                    Ok(results) => {
-                                        let n = results.len();
-                                        this.live_modrinth_results = results;
-                                        this.set_status(
-                                            format!("Loaded {n} live pack(s) from Modrinth over verified HTTPS."),
-                                            cx,
-                                        );
-                                    }
-                                    Err(err) => this.set_status(format!("Modrinth search failed: {err}"), cx),
-                                }
+                                this.start_background_modrinth_search(
+                                    modrinth_kind,
+                                    engine_for_modrinth.clone(),
+                                    cx,
+                                );
                             }))
-                            .child("Fetch Live Modrinth"),
+                            .child(if app.is_searching_modrinth {
+                                "Searching..."
+                            } else {
+                                "Fetch Live Modrinth"
+                            }),
                     )
                 }),
         )
+        .when(is_installed_tab && entries.is_empty(), |el| {
+            el.child(
+                MaterialCard::new("empty-installed-mods-card", CardVariant::Outlined).child(
+                    div().p(rem(1.25)).child(supporting_info(
+                        "mods-empty-installed-info",
+                        "No local mods, resource packs, shader packs, or data packs installed for this instance yet.",
+                    )),
+                ),
+            )
+        })
         .child(
             div().flex().flex_col().gap(rem(0.75)).children(
-                entries.into_iter().map(|m| {
+                entries.into_iter().enumerate().map(|(idx, m)| {
                     let mod_for_hash = m.clone();
                     let mod_for_vt = m.clone();
+                    let installed_path_opt = m.installed_path.clone();
+                    let is_enabled = m.enabled;
+                    let mod_name_toggle = m.name.clone();
                     let sha_badge = m
                         .sha256
                         .as_deref()
                         .map(|h| format!("SHA-256: {}…", &h[..12.min(h.len())]))
                         .unwrap_or_else(|| "Hash: On demand".into());
 
-                    MaterialCard::new(format!("mod-card-{}", m.id), CardVariant::Outlined).child(
+                    MaterialCard::new(format!("mod-card-{idx}-{}", m.id), CardVariant::Outlined).child(
                         div()
                             .flex()
                             .flex_col()
@@ -131,18 +155,25 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .items_center()
                                     .justify_between()
                                     .gap(rem(0.5))
-                                    .child(section_title(format!("mod-title-{}", m.id), format!("{} (v{})", m.name, m.version)))
+                                    .child(section_title(format!("mod-title-{idx}-{}", m.id), format!("{} (v{})", m.name, m.version)))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .gap(rem(0.35))
-                                            .child(status_fact_chip(format!("mod-kind-{}", m.id), m.kind.label(), StatusKind::Tonal))
-                                            .child(status_fact_chip(format!("mod-src-{}", m.id), m.source.clone(), StatusKind::Neutral))
-                                            .child(status_fact_chip(format!("mod-sha-{}", m.id), sha_badge, StatusKind::Success)),
+                                            .when(installed_path_opt.is_some(), |el| {
+                                                el.child(status_fact_chip(
+                                                    format!("mod-state-{idx}-{}", m.id),
+                                                    if is_enabled { "Enabled" } else { "Disabled" },
+                                                    if is_enabled { StatusKind::Success } else { StatusKind::Neutral },
+                                                ))
+                                            })
+                                            .child(status_fact_chip(format!("mod-kind-{idx}-{}", m.id), m.kind.label(), StatusKind::Tonal))
+                                            .child(status_fact_chip(format!("mod-src-{idx}-{}", m.id), m.source.clone(), StatusKind::Neutral))
+                                            .child(status_fact_chip(format!("mod-sha-{idx}-{}", m.id), sha_badge, StatusKind::Success)),
                                     ),
                             )
-                            .child(supporting_info(format!("mod-desc-{}", m.id), format!("by {} — {}", m.author, m.summary)))
+                            .child(supporting_info(format!("mod-desc-{idx}-{}", m.id), format!("by {} — {}", m.author, m.summary)))
                             .child(
                                 div()
                                     .flex()
@@ -150,8 +181,29 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .flex_wrap()
                                     .gap(rem(0.5))
                                     .pt(rem(0.25))
+                                    .when_some(installed_path_opt, |el, path_for_toggle| {
+                                        el.child(
+                                            MaterialButton::new(format!("toggle-mod-{idx}-{}", m.id))
+                                                .variant(ButtonVariant::Filled)
+                                                .button_size(ButtonSize::Small)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match toggle_installed_mod(&path_for_toggle) {
+                                                        Ok(_) => {
+                                                            this.refresh_installed_mods_cache();
+                                                            let action = if is_enabled { "Disabled" } else { "Enabled" };
+                                                            this.set_status(
+                                                                format!("{action} '{mod_name_toggle}'."),
+                                                                cx,
+                                                            );
+                                                        }
+                                                        Err(err) => this.set_status(format!("Toggle failed: {err}"), cx),
+                                                    }
+                                                }))
+                                                .child(if is_enabled { "Disable" } else { "Enable" }),
+                                        )
+                                    })
                                     .child(
-                                        MaterialButton::new(format!("verify-hash-{}", m.id))
+                                        MaterialButton::new(format!("verify-hash-{idx}-{}", m.id))
                                             .variant(ButtonVariant::Tonal)
                                             .button_size(ButtonSize::Small)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -166,7 +218,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                             .child("Verify Hashsum"),
                                     )
                                     .child(
-                                        MaterialButton::new(format!("vt-scan-{}", m.id))
+                                        MaterialButton::new(format!("vt-scan-{idx}-{}", m.id))
                                             .variant(ButtonVariant::Outlined)
                                             .button_size(ButtonSize::Small)
                                             .on_click(cx.listener(move |this, _, _, cx| {

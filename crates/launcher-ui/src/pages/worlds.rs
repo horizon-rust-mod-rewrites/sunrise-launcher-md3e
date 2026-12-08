@@ -4,16 +4,33 @@ use crate::app::LauncherApp;
 use gpui::{prelude::*, *};
 use gpui_kit_material::prelude::*;
 use launcher_core::storage::format_bytes;
-use launcher_core::worlds::{backup_world, copy_world};
+use launcher_core::worlds::{backup_world, copy_world, delete_world};
 
 pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElement {
-    let worlds = app.service.worlds_for_selected();
+    let worlds = app.cached_worlds.clone();
 
     div()
         .flex()
         .flex_col()
         .gap(rem(1.0))
-        .child(section_title("worlds-heading", "Single-Player Worlds"))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_title("worlds-heading", "Single-Player Worlds"))
+                .child(
+                    MaterialButton::new("worlds-refresh-btn")
+                        .variant(ButtonVariant::Tonal)
+                        .button_size(ButtonSize::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_worlds_cache();
+                            this.set_status("Refreshed worlds list.", cx);
+                        }))
+                        .child("Refresh"),
+                ),
+        )
         .when(worlds.is_empty(), |el| {
             el.child(
                 MaterialCard::new("empty-worlds-card", CardVariant::Outlined).child(
@@ -26,11 +43,14 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                 ),
             )
         })
-        .children(worlds.into_iter().map(|w| {
+        .children(worlds.into_iter().enumerate().map(|(idx, w)| {
             let folder_play = w.folder_name.clone();
             let folder_backup = w.folder_name.clone();
             let folder_copy = w.folder_name.clone();
-            MaterialCard::new(format!("world-card-{}", w.folder_name), CardVariant::Outlined).child(
+            let folder_delete = w.folder_name.clone();
+            let id_suffix = format!("{idx}-{}", w.folder_name);
+
+            MaterialCard::new(format!("world-card-{id_suffix}"), CardVariant::Outlined).child(
                 div()
                     .flex()
                     .flex_row()
@@ -43,8 +63,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .flex()
                             .flex_col()
                             .gap(rem(0.25))
-                            .child(section_title(format!("world-title-{}", w.folder_name), w.display_name))
-                            .child(supporting_info(format!("world-meta-{}", w.folder_name), format!(
+                            .child(section_title(format!("world-title-{id_suffix}"), w.display_name))
+                            .child(supporting_info(format!("world-meta-{id_suffix}"), format!(
                                 "{} • {} • {} data pack(s)",
                                 w.game_mode,
                                 format_bytes(w.size_bytes),
@@ -57,36 +77,36 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .flex_row()
                             .gap(rem(0.5))
                             .child(
-                                MaterialButton::new(format!("world-play-{}", w.folder_name))
+                                MaterialButton::new(format!("world-play-{id_suffix}"))
                                     .variant(ButtonVariant::Filled)
                                     .button_size(ButtonSize::Small)
+                                    .disabled(app.is_downloading)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(inst) = this.service.selected_instance().cloned() {
-                                            match this
-                                                .service
-                                                .prepare_launch_command(&inst.id, Some(&folder_play))
-                                            {
-                                                Ok(cmd) => this.set_status(
-                                                    format!("Launching straight into world '{folder_play}': {}", cmd.program.display()),
-                                                    cx,
-                                                ),
-                                                Err(e) => this.set_status(format!("Error: {e}"), cx),
-                                            }
+                                            this.start_background_download(
+                                                inst.id,
+                                                true,
+                                                Some(folder_play.clone()),
+                                                cx,
+                                            );
                                         }
                                     }))
                                     .child("Play"),
                             )
                             .child(
-                                MaterialButton::new(format!("world-backup-{}", w.folder_name))
+                                MaterialButton::new(format!("world-backup-{id_suffix}"))
                                     .variant(ButtonVariant::Tonal)
                                     .button_size(ButtonSize::Small)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(inst) = this.service.selected_instance().cloned() {
                                             match backup_world(&inst.game_dir, &folder_backup) {
-                                                Ok(zip) => this.set_status(
-                                                    format!("Backed up world to {}", zip.display()),
-                                                    cx,
-                                                ),
+                                                Ok(zip) => {
+                                                    this.refresh_storage_cache();
+                                                    this.set_status(
+                                                        format!("Backed up world to {}", zip.display()),
+                                                        cx,
+                                                    );
+                                                }
                                                 Err(e) => this.set_status(format!("Backup failed: {e}"), cx),
                                             }
                                         }
@@ -94,21 +114,46 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .child("Back up"),
                             )
                             .child(
-                                MaterialButton::new(format!("world-copy-{}", w.folder_name))
+                                MaterialButton::new(format!("world-copy-{id_suffix}"))
                                     .variant(ButtonVariant::Outlined)
                                     .button_size(ButtonSize::Small)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(inst) = this.service.selected_instance().cloned() {
                                             match copy_world(&inst.game_dir, &folder_copy) {
-                                                Ok(dst) => this.set_status(
-                                                    format!("Copied world to {}", dst.display()),
-                                                    cx,
-                                                ),
+                                                Ok(dst) => {
+                                                    this.refresh_worlds_cache();
+                                                    this.refresh_storage_cache();
+                                                    this.set_status(
+                                                        format!("Copied world to {}", dst.display()),
+                                                        cx,
+                                                    );
+                                                }
                                                 Err(e) => this.set_status(format!("Copy failed: {e}"), cx),
                                             }
                                         }
                                     }))
                                     .child("Copy"),
+                            )
+                            .child(
+                                MaterialButton::new(format!("world-delete-{id_suffix}"))
+                                    .variant(ButtonVariant::Outlined)
+                                    .button_size(ButtonSize::Small)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(inst) = this.service.selected_instance().cloned() {
+                                            match delete_world(&inst.game_dir, &folder_delete) {
+                                                Ok(()) => {
+                                                    this.refresh_worlds_cache();
+                                                    this.refresh_storage_cache();
+                                                    this.set_status(
+                                                        format!("Deleted world '{folder_delete}'."),
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(e) => this.set_status(format!("Delete failed: {e}"), cx),
+                                            }
+                                        }
+                                    }))
+                                    .child("Delete"),
                             ),
                     ),
             )

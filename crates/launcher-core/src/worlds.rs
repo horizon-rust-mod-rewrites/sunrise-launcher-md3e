@@ -4,7 +4,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorldSummary {
@@ -17,6 +17,18 @@ pub struct WorldSummary {
     pub datapacks: Vec<String>,
 }
 
+/// Validates that a world folder name is a single normal directory name with no path traversal.
+pub fn validate_world_folder(world_folder: &str) -> Result<()> {
+    if world_folder.is_empty() || world_folder.contains(['/', '\\']) {
+        anyhow::bail!("Invalid world folder name: '{world_folder}'");
+    }
+    let mut comps = Path::new(world_folder).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => anyhow::bail!("Invalid world folder name: '{world_folder}'"),
+    }
+}
+
 pub fn list_worlds(instance_dir: &Path) -> Vec<WorldSummary> {
     let saves_dir = instance_dir.join("saves");
     let Ok(entries) = std::fs::read_dir(&saves_dir) else {
@@ -25,10 +37,13 @@ pub fn list_worlds(instance_dir: &Path) -> Vec<WorldSummary> {
 
     let mut worlds = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
             continue;
         }
+        let path = entry.path();
         let folder_name = entry.file_name().to_string_lossy().to_string();
         let size_bytes = dir_size(&path);
         let last_modified = entry
@@ -48,7 +63,7 @@ pub fn list_worlds(instance_dir: &Path) -> Vec<WorldSummary> {
             datapacks,
         });
     }
-    worlds.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    worlds.sort_by_key(|a| std::cmp::Reverse(a.last_modified));
     worlds
 }
 
@@ -64,6 +79,7 @@ pub fn list_world_datapacks(world_dir: &Path) -> Vec<String> {
 }
 
 pub fn backup_world(instance_dir: &Path, world_folder: &str) -> Result<PathBuf> {
+    validate_world_folder(world_folder)?;
     let world_dir = instance_dir.join("saves").join(world_folder);
     if !world_dir.exists() {
         anyhow::bail!("World not found: {world_folder}");
@@ -82,6 +98,7 @@ pub fn backup_world(instance_dir: &Path, world_folder: &str) -> Result<PathBuf> 
 }
 
 pub fn copy_world(instance_dir: &Path, world_folder: &str) -> Result<PathBuf> {
+    validate_world_folder(world_folder)?;
     let src = instance_dir.join("saves").join(world_folder);
     if !src.exists() {
         anyhow::bail!("World not found: {world_folder}");
@@ -101,6 +118,7 @@ pub fn copy_world(instance_dir: &Path, world_folder: &str) -> Result<PathBuf> {
 }
 
 pub fn delete_world(instance_dir: &Path, world_folder: &str) -> Result<()> {
+    validate_world_folder(world_folder)?;
     let target = instance_dir.join("saves").join(world_folder);
     if target.exists() {
         std::fs::remove_dir_all(&target)?;
@@ -115,9 +133,13 @@ fn dir_size(path: &Path) -> u64 {
     entries
         .flatten()
         .map(|e| {
-            let p = e.path();
-            if p.is_dir() {
-                dir_size(&p)
+            let Ok(ft) = e.file_type() else {
+                return 0;
+            };
+            if ft.is_symlink() {
+                0
+            } else if ft.is_dir() {
+                dir_size(&e.path())
             } else {
                 e.metadata().map(|m| m.len()).unwrap_or(0)
             }
@@ -129,11 +151,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let target = dst.join(entry.file_name());
-        if p.is_dir() {
+        if ft.is_dir() {
             copy_dir_recursive(&p, &target)?;
-        } else {
+        } else if ft.is_file() {
             std::fs::copy(&p, &target)?;
         }
     }
@@ -148,14 +174,39 @@ fn zip_dir_recursive<W: Write + std::io::Seek>(
 ) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             zip_dir_recursive(zip, base, &p, options)?;
-        } else if p.is_file() {
+        } else if ft.is_file() {
             let rel = p.strip_prefix(base)?.to_string_lossy().replace('\\', "/");
             zip.start_file(rel, options)?;
             zip.write_all(&std::fs::read(&p)?)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_world_folder_path_traversal() {
+        let dir = std::env::temp_dir().join(format!("sunrise-world-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("saves")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+
+        for bad in ["", ".", "..", "../outside", "a/b", r"..\outside", "/abs"] {
+            assert!(backup_world(&dir, bad).is_err(), "backup should reject {bad}");
+            assert!(copy_world(&dir, bad).is_err(), "copy should reject {bad}");
+            assert!(delete_world(&dir, bad).is_err(), "delete should reject {bad}");
+        }
+        assert!(dir.join("outside").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

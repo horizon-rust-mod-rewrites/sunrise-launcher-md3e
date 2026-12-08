@@ -1,6 +1,7 @@
 //! Settings page: Material 3 Expressive appearance, contrast, language, and storage cleanup.
 
 use crate::app::LauncherApp;
+use crate::theme_bridge;
 use gpui::{prelude::*, *};
 use gpui_kit_material::prelude::*;
 use launcher_core::i18n::SUPPORTED_LANGUAGES;
@@ -10,7 +11,7 @@ use launcher_core::storage::{StorageReport, format_bytes};
 pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElement {
     let theme_cfg = app.service.settings.theme.clone();
     let current_lang = app.service.settings.language.clone();
-    let report = app.service.storage_report();
+    let report = &app.cached_storage_report;
 
     div()
         .flex()
@@ -49,6 +50,25 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                         cx.notify();
                                     })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(rem(0.5))
+                            .children(theme_bridge::PRESET_OPTIONS.iter().map(|(key, label)| {
+                                let preset_key = (*key).to_string();
+                                let is_selected = theme_cfg.preset.eq_ignore_ascii_case(key);
+                                FilterChip::new(format!("preset-{key}"), *label)
+                                    .selected(is_selected)
+                                    .on_toggle(cx.listener(move |this, _, window, cx| {
+                                        this.service.settings.theme.preset = preset_key.clone();
+                                        let _ = this.service.save_all();
+                                        this.apply_current_theme(window, cx);
+                                        cx.notify();
+                                    }))
+                            })),
                     )
                     .child(
                         div()
@@ -136,18 +156,36 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                         format_bytes(report.caches_bytes),
                     )))
                     .child(
-                        MaterialButton::new("clear-cache-btn")
-                            .variant(ButtonVariant::Tonal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                match StorageReport::clear_caches(&this.service.data_root()) {
-                                    Ok(freed) => this.set_status(
-                                        format!("Cleared cache: freed {}", format_bytes(freed)),
-                                        cx,
-                                    ),
-                                    Err(e) => this.set_status(format!("Cache clear failed: {e}"), cx),
-                                }
-                            }))
-                            .child("Clear Cached Downloads"),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(rem(0.5))
+                            .child(
+                                MaterialButton::new("clear-cache-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        match StorageReport::clear_caches(&this.service.data_root()) {
+                                            Ok(freed) => {
+                                                this.refresh_storage_cache();
+                                                this.set_status(
+                                                    format!("Cleared cache: freed {}", format_bytes(freed)),
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => this.set_status(format!("Cache clear failed: {e}"), cx),
+                                        }
+                                    }))
+                                    .child("Clear Cached Downloads"),
+                            )
+                            .child(
+                                MaterialButton::new("refresh-storage-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_storage_cache();
+                                        cx.notify();
+                                    }))
+                                    .child("Refresh"),
+                            ),
                     ),
             ),
         )

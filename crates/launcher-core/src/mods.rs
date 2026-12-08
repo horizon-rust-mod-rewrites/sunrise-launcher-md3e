@@ -63,10 +63,10 @@ impl ModEntry {
         if let Some(hash) = &self.sha256 {
             return Ok(Some(hash.clone()));
         }
-        if let Some(path) = &self.installed_path {
-            if path.is_file() {
-                return Ok(Some(sha256_file(path)?));
-            }
+        if let Some(path) = &self.installed_path
+            && path.is_file()
+        {
+            return Ok(Some(sha256_file(path)?));
         }
         Ok(None)
     }
@@ -96,9 +96,39 @@ pub trait ModProvider: Send + Sync {
     fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>>;
 }
 
+/// Enables or disables a locally installed mod or pack by toggling a `.disabled` suffix.
+pub fn toggle_installed_mod(path: &Path) -> Result<PathBuf> {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("Invalid mod path: {}", path.display()))?;
+    let next_name = if let Some(stripped) = fname.strip_suffix(".disabled") {
+        stripped.to_string()
+    } else {
+        format!("{fname}.disabled")
+    };
+    let next_path = path.with_file_name(next_name);
+    std::fs::rename(path, &next_path)?;
+    Ok(next_path)
+}
+
 /// Scans an instance directory for installed mods or packs of a given [`ModKind`],
 /// computing SHA-256 checksums for files so hash checks and VirusTotal links work immediately.
 pub fn scan_installed(instance_dir: &Path, engine: &EngineId, kind: ModKind) -> Vec<ModEntry> {
+    scan_installed_with_hashes(instance_dir, engine, kind, true)
+}
+
+/// Scans installed mods/packs without eagerly SHA-256 hashing every file (hashes remain on demand).
+pub fn scan_installed_metadata(instance_dir: &Path, engine: &EngineId, kind: ModKind) -> Vec<ModEntry> {
+    scan_installed_with_hashes(instance_dir, engine, kind, false)
+}
+
+fn scan_installed_with_hashes(
+    instance_dir: &Path,
+    engine: &EngineId,
+    kind: ModKind,
+    compute_hashes: bool,
+) -> Vec<ModEntry> {
     let folder = instance_dir.join(kind.folder_name(engine));
     let Ok(entries) = std::fs::read_dir(&folder) else {
         return Vec::new();
@@ -117,7 +147,7 @@ pub fn scan_installed(instance_dir: &Path, engine: &EngineId, kind: ModKind) -> 
             .trim_end_matches(".hmod")
             .trim_end_matches(".zip")
             .to_string();
-        let sha256 = if path.is_file() {
+        let sha256 = if compute_hashes && path.is_file() {
             sha256_file(&path).ok()
         } else {
             None

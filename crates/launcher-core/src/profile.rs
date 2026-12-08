@@ -4,6 +4,7 @@
 //! Xbox Live, or Mojang authentication code.
 
 use anyhow::Result;
+use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -55,7 +56,8 @@ impl LocalProfile {
 /// Deterministic offline UUID matching vanilla's `UUID.nameUUIDFromBytes("OfflinePlayer:" + name)`.
 pub fn offline_uuid_for(username: &str) -> Uuid {
     let seed = format!("OfflinePlayer:{username}");
-    Uuid::new_v3(&Uuid::NAMESPACE_OID, seed.as_bytes())
+    let digest: [u8; 16] = Md5::digest(seed.as_bytes()).into();
+    uuid::Builder::from_md5_bytes(digest).into_uuid()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -93,7 +95,23 @@ impl ProfileStore {
     }
 
     pub fn add_profile(&mut self, username: impl Into<String>) -> LocalProfile {
-        let profile = LocalProfile::new(username);
+        let raw = username.into();
+        let trimmed = raw.trim();
+        let clean_name = if trimmed.is_empty() {
+            "Player"
+        } else {
+            trimmed
+        };
+        let candidate_id = offline_uuid_for(clean_name).to_string();
+        if let Some(existing) = self
+            .profiles
+            .iter()
+            .find(|p| p.id == candidate_id || p.username.eq_ignore_ascii_case(clean_name))
+        {
+            self.active_profile_id = Some(existing.id.clone());
+            return existing.clone();
+        }
+        let profile = LocalProfile::new(clean_name);
         self.active_profile_id = Some(profile.id.clone());
         self.profiles.push(profile.clone());
         profile
@@ -118,8 +136,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offline_uuid_is_deterministic() {
+    fn offline_uuid_is_deterministic_and_matches_vanilla() {
         assert_eq!(offline_uuid_for("Steve"), offline_uuid_for("Steve"));
         assert_ne!(offline_uuid_for("Steve"), offline_uuid_for("Alex"));
+        assert_eq!(
+            offline_uuid_for("Steve"),
+            Uuid::parse_str("5627dd98-e6be-3c21-b8a8-e92344183641").unwrap()
+        );
+    }
+
+    #[test]
+    fn add_profile_trims_and_deduplicates() {
+        let mut store = ProfileStore::default();
+        let p1 = store.add_profile("  Steve  ");
+        assert_eq!(p1.username, "Steve");
+        let p2 = store.add_profile("steve");
+        assert_eq!(store.profiles.len(), 1);
+        assert_eq!(p2.id, p1.id);
+        let p3 = store.add_profile("   ");
+        assert_eq!(p3.username, "Player");
+        assert_eq!(store.profiles.len(), 2);
     }
 }

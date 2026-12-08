@@ -87,6 +87,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     this.service.instances.selected_instance_id = Some(inst.id.clone());
                                     this.service.instances.instances.push(inst);
                                     let _ = this.service.save_all();
+                                    this.refresh_worlds_cache();
+                                    this.refresh_installed_mods_cache();
                                     this.set_status("Created new Sunrise instance.", cx);
                                 }))
                                 .child("+ Sunrise Instance"),
@@ -106,6 +108,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     this.service.instances.selected_instance_id = Some(inst.id.clone());
                                     this.service.instances.instances.push(inst);
                                     let _ = this.service.save_all();
+                                    this.refresh_worlds_cache();
+                                    this.refresh_installed_mods_cache();
                                     this.set_status("Created new Horizon Rust instance.", cx);
                                 }))
                                 .child("+ Horizon Rust Instance"),
@@ -129,6 +133,8 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.service.instances.selected_instance_id = Some(id_for_click.clone());
                             let _ = this.service.save_all();
+                            this.refresh_worlds_cache();
+                            this.refresh_installed_mods_cache();
                             cx.notify();
                         }))
                 }),

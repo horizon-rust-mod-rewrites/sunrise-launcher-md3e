@@ -7,8 +7,12 @@ use gpui_kit_material::icons::Symbol;
 use gpui_kit_material::{prelude::*, theme};
 use launcher_core::console::LogLevel;
 use launcher_core::engine::EngineId;
+use launcher_core::i18n::translate;
 use launcher_core::mods::{ModEntry, ModKind};
+use launcher_core::net::DownloadedBuild;
 use launcher_core::settings::AppearanceMode;
+use launcher_core::storage::StorageReport;
+use launcher_core::worlds::WorldSummary;
 use launcher_core::LauncherService;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,28 +74,76 @@ pub struct LauncherApp {
     pub rail_expanded: bool,
     pub engine_filter: Option<EngineId>,
     pub mods_tab: String,
-    pub mods_kind: ModKind,
     pub live_modrinth_results: Vec<ModEntry>,
     pub server_tab: String,
     pub selected_server_idx: usize,
     pub is_downloading: bool,
+    pub is_searching_modrinth: bool,
+    pub is_uploading_log: bool,
+    pub theme_animating: bool,
+    pub game_monitor_active: bool,
+    pub cached_installed_mods: Vec<ModEntry>,
+    pub cached_worlds: Vec<WorldSummary>,
+    pub cached_storage_report: StorageReport,
     pub status_banner: Option<String>,
 }
 
 impl LauncherApp {
     pub fn new(service: LauncherService) -> Self {
+        let cached_installed_mods = service
+            .selected_instance()
+            .map(|inst| service.installed_all_mods(inst))
+            .unwrap_or_default();
+        let cached_worlds = service.worlds_for_selected();
+        let cached_storage_report = service.storage_report();
+
         Self {
             service,
             route: Route::Home,
             rail_expanded: true,
             engine_filter: None,
             mods_tab: "discover".into(),
-            mods_kind: ModKind::NativeMod,
             live_modrinth_results: Vec::new(),
             server_tab: "overview".into(),
             selected_server_idx: 0,
             is_downloading: false,
+            is_searching_modrinth: false,
+            is_uploading_log: false,
+            theme_animating: false,
+            game_monitor_active: false,
+            cached_installed_mods,
+            cached_worlds,
+            cached_storage_report,
             status_banner: None,
+        }
+    }
+
+    pub fn tr<'a>(&self, key: &'a str) -> &'a str {
+        translate(&self.service.settings.language, key)
+    }
+
+    pub fn refresh_installed_mods_cache(&mut self) {
+        self.cached_installed_mods = self
+            .service
+            .selected_instance()
+            .map(|inst| self.service.installed_all_mods(inst))
+            .unwrap_or_default();
+    }
+
+    pub fn refresh_worlds_cache(&mut self) {
+        self.cached_worlds = self.service.worlds_for_selected();
+    }
+
+    pub fn refresh_storage_cache(&mut self) {
+        self.cached_storage_report = self.service.storage_report();
+    }
+
+    pub fn refresh_caches_for_route(&mut self) {
+        match self.route {
+            Route::Mods => self.refresh_installed_mods_cache(),
+            Route::Worlds => self.refresh_worlds_cache(),
+            Route::Settings => self.refresh_storage_cache(),
+            _ => {}
         }
     }
 
@@ -102,13 +154,13 @@ impl LauncherApp {
         cx.notify();
     }
 
-
     /// Runs GitHub Release download, SHA-256 verification, and archive extraction on a background
     /// OS thread so GPUI's UI event loop never blocks or crashes on Windows/Linux/macOS.
     pub fn start_background_download(
         &mut self,
         instance_id: String,
         launch_after: bool,
+        world_to_join: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.is_downloading {
@@ -128,16 +180,24 @@ impl LauncherApp {
         };
 
         // If already installed on disk and launch_after is true, launch immediately!
-        if launch_after {
-            if let Some(existing) = self.service.resolve_build_for_instance(&instance) {
-                if existing.binary_path.as_ref().is_some_and(|p| p.exists()) {
-                    match self.service.launch_instance(&instance_id, None) {
-                        Ok(()) => self.set_status("Game process started! Live output is streaming to Console.", cx),
-                        Err(err) => self.set_status(format!("{err}"), cx),
-                    }
-                    return;
+        if launch_after
+            && let Some(existing) = self.service.resolve_build_for_instance(&instance)
+            && existing.binary_path.as_ref().is_some_and(|p| p.exists())
+        {
+            match self
+                .service
+                .launch_instance(&instance_id, world_to_join.as_deref())
+            {
+                Ok(()) => {
+                    self.start_game_monitor(cx);
+                    self.set_status(
+                        "Game process started! Live output is streaming to Console.",
+                        cx,
+                    );
                 }
+                Err(err) => self.set_status(format!("{err}"), cx),
             }
+            return;
         }
 
         let Some(adapter) = self.service.engines.get(&instance.engine) else {
@@ -155,7 +215,7 @@ impl LauncherApp {
             cx,
         );
 
-        let (tx, rx) = std::sync::mpsc::channel::<Result<(String, std::path::PathBuf, String), String>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<DownloadedBuild, String>>();
         std::thread::spawn(move || {
             let outcome = launcher_core::net::download_latest_engine_build(
                 &repo_url,
@@ -175,26 +235,24 @@ impl LauncherApp {
                         let _ = this.update(cx, |app, cx| {
                             app.is_downloading = false;
                             match result {
-                                Ok((version, bin_path, sha256)) => {
-                                    let build_id = format!("{}:{}", engine_done.as_str(), version);
-                                    app.service.builds.upsert_builds(vec![launcher_core::builds::GameBuild {
-                                        id: build_id.clone(),
-                                        engine: engine_done.clone(),
-                                        version: version.clone(),
-                                        channel,
-                                        installed: true,
-                                        prepared: false,
-                                        extras_enabled: engine_done.as_str() == "sunrise",
-                                        binary_path: Some(bin_path.clone()),
-                                        download_url: None,
-                                        sha256: Some(sha256.clone()),
-                                        published_at: None,
-                                    }]);
-                                    if let Some(entry) = app.service.builds.builds.iter_mut().find(|b| b.id == build_id) {
-                                        entry.installed = true;
-                                        entry.binary_path = Some(bin_path.clone());
-                                        entry.sha256 = Some(sha256.clone());
-                                    }
+                                Ok(dl) => {
+                                    let short_sha = &dl.sha256[..12.min(dl.sha256.len())];
+                                    let build_id = format!("{}:{}", engine_done.as_str(), dl.version);
+                                    app.service.builds.upsert_builds(vec![
+                                        launcher_core::builds::GameBuild {
+                                            id: build_id.clone(),
+                                            engine: engine_done.clone(),
+                                            version: dl.version.clone(),
+                                            channel: dl.channel,
+                                            installed: true,
+                                            prepared: false,
+                                            extras_enabled: engine_done.as_str() == "sunrise",
+                                            binary_path: Some(dl.binary_path.clone()),
+                                            download_url: Some(dl.download_url.clone()),
+                                            sha256: Some(dl.sha256.clone()),
+                                            published_at: None,
+                                        },
+                                    ]);
                                     if let Some(inst_mut) = app
                                         .service
                                         .instances
@@ -202,24 +260,34 @@ impl LauncherApp {
                                         .iter_mut()
                                         .find(|i| i.id == instance_id)
                                     {
-                                        inst_mut.pinned_version = Some(version.clone());
+                                        inst_mut.pinned_version = Some(dl.version.clone());
                                     }
                                     let _ = app.service.save_all();
+                                    app.refresh_storage_cache();
+
                                     if launch_after {
-                                        match app.service.launch_instance(&instance_id, None) {
-                                            Ok(()) => app.set_status(
-                                                format!("Verified (SHA-256: {}…) & launched {}!", &sha256[..12], version),
-                                                cx,
-                                            ),
+                                        match app
+                                            .service
+                                            .launch_instance(&instance_id, world_to_join.as_deref())
+                                        {
+                                            Ok(()) => {
+                                                app.start_game_monitor(cx);
+                                                app.set_status(
+                                                    format!(
+                                                        "Verified (SHA-256: {short_sha}…) & launched {}!",
+                                                        dl.version
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
                                             Err(err) => app.set_status(format!("Launch error: {err}"), cx),
                                         }
                                     } else {
                                         app.set_status(
                                             format!(
-                                                "Installed {} (SHA-256 verified: {}…) -> {}",
-                                                version,
-                                                &sha256[..12],
-                                                bin_path.display()
+                                                "Installed {} (SHA-256 verified: {short_sha}…) -> {}",
+                                                dl.version,
+                                                dl.binary_path.display()
                                             ),
                                             cx,
                                         );
@@ -248,9 +316,201 @@ impl LauncherApp {
         .detach();
     }
 
-    pub fn apply_current_theme(&self, window: &mut Window, cx: &mut App) {
+    /// Runs live Modrinth search on a background OS thread without blocking the UI loop.
+    pub fn start_background_modrinth_search(
+        &mut self,
+        kind: ModKind,
+        engine: EngineId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_searching_modrinth {
+            return;
+        }
+        self.is_searching_modrinth = true;
+        self.set_status("Searching Modrinth over verified HTTPS...", cx);
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<ModEntry>, String>>();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::net::search_modrinth_packs("", kind, &engine)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_searching_modrinth = false;
+                            match result {
+                                Ok(results) => {
+                                    let n = results.len();
+                                    app.live_modrinth_results = results;
+                                    app.set_status(
+                                        format!("Loaded {n} live pack(s) from Modrinth over verified HTTPS."),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => app.set_status(format!("Modrinth search failed: {err}"), cx),
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_searching_modrinth = false;
+                            app.set_status("Modrinth search worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Uploads scrubbed console logs to mclo.gs on a background OS thread.
+    pub fn start_background_log_upload(&mut self, cx: &mut Context<Self>) {
+        if self.is_uploading_log {
+            return;
+        }
+        let scrubbed = match self.service.export_scrubbed_log() {
+            Ok(s) => s,
+            Err(err) => {
+                self.set_status(format!("Upload failed: {err}"), cx);
+                return;
+            }
+        };
+        self.is_uploading_log = true;
+        self.set_status("Uploading scrubbed log to mclo.gs...", cx);
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::net::upload_scrubbed_log_to_mclogs(&scrubbed)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_uploading_log = false;
+                            match result {
+                                Ok(url) => {
+                                    app.service.log(
+                                        LogLevel::Info,
+                                        "console",
+                                        format!("Uploaded scrubbed log to verified URL: {url}"),
+                                    );
+                                    app.set_status(
+                                        format!("Uploaded scrubbed log to verified link: {url}"),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => app.set_status(format!("Upload failed: {err}"), cx),
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_uploading_log = false;
+                            app.set_status("Log upload worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Polls running game & server processes every 250ms to stream console updates and record exits.
+    pub fn start_game_monitor(&mut self, cx: &mut Context<Self>) {
+        if self.game_monitor_active {
+            return;
+        }
+        self.game_monitor_active = true;
+        let mut last_line_count = self
+            .service
+            .console
+            .lock()
+            .map(|b| b.lines.len())
+            .unwrap_or(0);
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+
+                let mut keep_running = false;
+                let updated = this.update(cx, |app, cx| {
+                    let mut changed = app.service.refresh_server_statuses();
+                    if let Some((_, code, elapsed)) = app.service.poll_active_game() {
+                        app.refresh_worlds_cache();
+                        app.refresh_storage_cache();
+                        let msg = match code {
+                            Some(0) => format!("Game exited cleanly after {elapsed}s."),
+                            Some(2) => "Game refused launch flags (exit code 2). Check Console output.".into(),
+                            Some(c) => format!("Game exited with code {c} after {elapsed}s. Check Console output."),
+                            None => format!("Game terminated after {elapsed}s."),
+                        };
+                        app.status_banner = Some(msg);
+                        changed = true;
+                    }
+
+                    let current_lines = app
+                        .service
+                        .console
+                        .lock()
+                        .map(|b| b.lines.len())
+                        .unwrap_or(0);
+                    if current_lines != last_line_count {
+                        last_line_count = current_lines;
+                        changed = true;
+                    }
+
+                    keep_running =
+                        app.service.active_game.is_some() || !app.service.active_servers.is_empty();
+                    if !keep_running {
+                        app.game_monitor_active = false;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+
+                if updated.is_err() || !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn apply_current_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scheme = theme_bridge::scheme_from_settings(&self.service.settings.theme);
-        theme::apply_scheme(scheme, window, cx);
+        let running = theme::advance_component_theme(scheme, 1.0, window, cx);
+        if running && !self.theme_animating {
+            self.theme_animating = true;
+            cx.on_next_frame(window, |app, window, cx| {
+                app.theme_animating = false;
+                app.apply_current_theme(window, cx);
+            });
+        }
     }
 
     fn nav_icon(name: &str) -> NavIcon {
@@ -262,14 +522,14 @@ impl LauncherApp {
 
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items = vec![
-            NavItem::new("home", "Play", Self::nav_icon("play_arrow")),
-            NavItem::new("instances", "Instances", Self::nav_icon("folder_open")),
-            NavItem::new("mods", "Mods", Self::nav_icon("extension")),
-            NavItem::new("worlds", "Worlds", Self::nav_icon("public")),
-            NavItem::new("servers", "Servers", Self::nav_icon("dns")),
-            NavItem::new("skins", "Skins", Self::nav_icon("checkroom")),
-            NavItem::new("console", "Console", Self::nav_icon("terminal")),
-            NavItem::new("settings", "Settings", Self::nav_icon("settings")),
+            NavItem::new("home", self.tr("Play"), Self::nav_icon("play_arrow")),
+            NavItem::new("instances", self.tr("Instances"), Self::nav_icon("folder_open")),
+            NavItem::new("mods", self.tr("Mods"), Self::nav_icon("extension")),
+            NavItem::new("worlds", self.tr("Worlds"), Self::nav_icon("public")),
+            NavItem::new("servers", self.tr("Servers"), Self::nav_icon("dns")),
+            NavItem::new("skins", self.tr("Skins"), Self::nav_icon("checkroom")),
+            NavItem::new("console", self.tr("Console"), Self::nav_icon("terminal")),
+            NavItem::new("settings", self.tr("Settings"), Self::nav_icon("settings")),
         ];
 
         NavigationRail::new("launcher-rail", "Primary Navigation")
@@ -279,6 +539,7 @@ impl LauncherApp {
             .expanded(self.rail_expanded)
             .on_change(cx.listener(|this, val: &SharedString, _, cx| {
                 this.route = Route::from_str(val.as_ref());
+                this.refresh_caches_for_route();
                 cx.notify();
             }))
     }
@@ -300,7 +561,7 @@ impl LauncherApp {
             .unwrap_or_else(|| "Sunrise & Horizon Rust Multi-Engine".into());
 
         TopAppBar::new("launcher-top-bar", TopAppBarVariant::Small)
-            .title(self.route.title())
+            .title(self.tr(self.route.title()))
             .subtitle(engine_subtitle)
             .action(
                 AssistChip::new("offline-profile-chip", active_profile).on_click(cx.listener(

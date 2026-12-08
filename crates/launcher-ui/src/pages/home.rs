@@ -41,12 +41,20 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .map(|p| format!("{} (Offline UUID: {})", p.username, p.offline_uuid))
         .unwrap_or_else(|| "Player (Offline)".into());
 
-    let engine_desc = app
-        .service
-        .engines
-        .get(&engine_id)
+    let engine_adapter = app.service.engines.get(&engine_id);
+    let supports_extras = engine_adapter
+        .as_ref()
+        .is_some_and(|e| e.capabilities().supports_extras_toggle);
+    let engine_desc = engine_adapter
         .map(|e| format!("{} — {}", e.display_name(), e.description()))
         .unwrap_or_else(|| format!("Engine: {engine_id}"));
+
+    let play_label = if is_running {
+        app.tr("Stop Game")
+    } else {
+        app.tr("Play")
+    };
+    let play_disabled = inst_id.is_empty() || (!is_running && app.is_downloading);
 
     div()
         .flex()
@@ -84,6 +92,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 MaterialButton::new("hero-play-btn")
                                     .variant(ButtonVariant::Filled)
                                     .button_size(ButtonSize::Large)
+                                    .disabled(play_disabled)
                                     .on_click(cx.listener({
                                         let inst_id = inst_id.clone();
                                         move |this, _, _, cx| {
@@ -93,11 +102,11 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                                     Err(err) => this.set_status(format!("Stop failed: {err}"), cx),
                                                 }
                                             } else {
-                                                this.start_background_download(inst_id.clone(), true, cx);
+                                                this.start_background_download(inst_id.clone(), true, None, cx);
                                             }
                                         }
                                     }))
-                                    .child(if is_running { "Stop Game" } else { "Play" }),
+                                    .child(play_label),
                             )
                             .child(
                                 MaterialButton::new("hero-refresh-releases-btn")
@@ -106,15 +115,17 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .on_click(cx.listener({
                                         let inst_id = inst_id.clone();
                                         move |this, _, _, cx| {
-                                            this.start_background_download(inst_id.clone(), false, cx);
+                                            this.start_background_download(inst_id.clone(), false, None, cx);
                                         }
                                     }))
-                                    .disabled(app.is_downloading).child(if app.is_downloading { "Downloading..." } else { "Download Build" }),
+                                    .disabled(inst_id.is_empty() || app.is_downloading)
+                                    .child(if app.is_downloading { "Downloading..." } else { "Download Build" }),
                             )
                             .child(
                                 MaterialButton::new("hero-shortcut-btn")
                                     .variant(ButtonVariant::Outlined)
                                     .button_size(ButtonSize::Large)
+                                    .disabled(inst_id.is_empty())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(inst) = this.service.selected_instance().cloned() {
                                             match create_desktop_shortcut(&inst) {
@@ -150,6 +161,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .on_toggle(cx.listener(|this, _, _, cx| {
                                         if let Some(i) = this.service.instances.selected_mut() {
                                             i.channel = BuildChannel::Stable;
+                                            i.pinned_version = None;
                                             let _ = this.service.save_all();
                                         }
                                         cx.notify();
@@ -161,6 +173,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .on_toggle(cx.listener(|this, _, _, cx| {
                                         if let Some(i) = this.service.instances.selected_mut() {
                                             i.channel = BuildChannel::Nightly;
+                                            i.pinned_version = None;
                                             let _ = this.service.save_all();
                                         }
                                         cx.notify();
@@ -172,6 +185,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .on_toggle(cx.listener(|this, _, _, cx| {
                                         if let Some(i) = this.service.instances.selected_mut() {
                                             i.channel = BuildChannel::Dev;
+                                            i.pinned_version = None;
                                             let _ = this.service.save_all();
                                         }
                                         cx.notify();
@@ -181,8 +195,13 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .child(
                         MaterialSwitch::new("sunrise-extras-switch", "Sunrise Extras")
                             .show_label(true)
-                            .supporting_text("Enable Sunrise build extras (ignored on vanilla-exact or Horizon builds)")
-                            .checked(extras_on)
+                            .supporting_text(if supports_extras {
+                                "Enable Sunrise build extras (Sunrise engine only)"
+                            } else {
+                                "Not applicable to the selected engine"
+                            })
+                            .disabled(!supports_extras)
+                            .checked(supports_extras && extras_on)
                             .on_change(cx.listener(|this, on: &bool, _, cx| {
                                 if let Some(i) = this.service.instances.selected_mut() {
                                     i.launch_options.sunrise_extras = *on;
@@ -203,6 +222,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                         .variant(ButtonVariant::Tonal)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.route = Route::Mods;
+                            this.refresh_caches_for_route();
                             cx.notify();
                         }))
                         .child("Browse Mods & Packs"),
@@ -212,6 +232,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                         .variant(ButtonVariant::Tonal)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.route = Route::Worlds;
+                            this.refresh_caches_for_route();
                             cx.notify();
                         }))
                         .child("Manage Worlds"),

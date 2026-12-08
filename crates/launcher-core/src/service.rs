@@ -1,22 +1,24 @@
 //! High-level decoupled facade used by both the GPUI MD3E UI and the CLI.
 
-use crate::builds::{BuildCatalog, GameBuild};
+use crate::builds::{BuildCatalog, BuildChannel, GameBuild, is_real_archive_url};
 use crate::console::{LogBuffer, LogLevel};
 use crate::engine::{EngineId, EngineRegistry, LaunchCommand};
 use crate::instance::{Instance, InstanceStore};
-use crate::mods::{ModEntry, ModKind, ModProvider, scan_installed};
+use crate::mods::{ModEntry, ModKind, ModProvider, scan_installed, scan_installed_metadata};
 use crate::net::{
-    download_verified_file, extract_build_archive, fetch_github_releases, search_modrinth_packs,
-    upload_scrubbed_log_to_mclogs,
+    download_verified_file, extract_build_archive, fetch_github_releases, filename_from_url,
+    sanitize_path_segment, search_modrinth_packs, upload_scrubbed_log_to_mclogs,
 };
 use crate::process::RunningProcess;
 use crate::profile::{LocalProfile, ProfileStore};
 use crate::security::{open_safe_url_in_browser, verify_safe_url, verify_sha256};
-use crate::servers::{ManagedServer, ServerStore};
+use crate::servers::{ManagedServer, ServerStatus, ServerStore};
 use crate::settings::LauncherSettings;
 use crate::storage::{DataLocation, StorageReport};
 use crate::worlds::{WorldSummary, list_worlds};
 use anyhow::Result;
+use chrono::Utc;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +33,7 @@ pub struct LauncherService {
     pub servers: ServerStore,
     pub console: Arc<Mutex<LogBuffer>>,
     pub active_game: Option<RunningProcess>,
+    pub active_servers: HashMap<String, RunningProcess>,
 }
 
 impl LauncherService {
@@ -42,7 +45,12 @@ impl LauncherService {
         let profiles = ProfileStore::load(&location.root_dir.join("profiles.json"))?;
         let instances =
             InstanceStore::load(&location.root_dir.join("instances.json"), &location.root_dir)?;
-        let servers = ServerStore::load(&location.root_dir.join("servers.json"))?;
+        let mut servers = ServerStore::load(&location.root_dir.join("servers.json"))?;
+        for srv in &mut servers.servers {
+            if matches!(srv.status, ServerStatus::Running | ServerStatus::Starting) {
+                srv.status = ServerStatus::Stopped;
+            }
+        }
 
         let builds_path = location.root_dir.join("builds.json");
         let mut builds = if builds_path.exists() {
@@ -78,6 +86,7 @@ impl LauncherService {
             servers,
             console: Arc::new(Mutex::new(console)),
             active_game: None,
+            active_servers: HashMap::new(),
         })
     }
 
@@ -105,15 +114,14 @@ impl LauncherService {
     }
 
     pub fn resolve_build_for_instance(&self, instance: &Instance) -> Option<GameBuild> {
-        if let Some(pinned) = &instance.pinned_version {
-            if let Some(found) = self
+        if let Some(pinned) = &instance.pinned_version
+            && let Some(found) = self
                 .builds
                 .builds
                 .iter()
                 .find(|b| b.engine == instance.engine && &b.version == pinned)
-            {
-                return Some(found.clone());
-            }
+        {
+            return Some(found.clone());
         }
         self.builds
             .latest_for(&instance.engine, instance.channel)
@@ -160,17 +168,14 @@ impl LauncherService {
             .download_url
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Build '{build_id}' has no verified download URL"))?;
-        let filename = url
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("release-asset.zip");
+        let safe_version = sanitize_path_segment(&build.version);
+        let filename = filename_from_url(url);
         let build_dir = self
             .location
             .root_dir
             .join("builds")
             .join(build.engine.as_str())
-            .join(&build.version);
+            .join(&safe_version);
         let archive_path = build_dir.join(filename);
 
         let sha256 = download_verified_file(url, &archive_path, build.sha256.as_deref(), None)?;
@@ -202,16 +207,15 @@ impl LauncherService {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Instance not found: {instance_id}"))?;
 
-        if let Some(existing) = self.resolve_build_for_instance(&instance) {
-            if let Some(bin) = &existing.binary_path {
-                if bin.exists() {
-                    return Ok(existing.id);
-                }
-            }
+        if let Some(existing) = self.resolve_build_for_instance(&instance)
+            && let Some(bin) = &existing.binary_path
+            && bin.exists()
+        {
+            return Ok(existing.id);
         }
 
         // Fetch live GitHub Releases so we have the real platform asset URL + SHA-256 digest
-        let _ = self.refresh_engine_releases(&instance.engine);
+        let refresh_err = self.refresh_engine_releases(&instance.engine).err();
 
         // Pick a release with a real downloadable archive (preferring instance channel, falling back to any available)
         let candidate = self
@@ -221,20 +225,24 @@ impl LauncherService {
             .find(|b| {
                 b.engine == instance.engine
                     && b.channel == instance.channel
-                    && b.download_url.as_deref().is_some_and(|u| u.ends_with(".zip") || u.ends_with(".tar.gz"))
+                    && b.download_url.as_deref().is_some_and(is_real_archive_url)
             })
             .or_else(|| {
                 self.builds.builds.iter().find(|b| {
                     b.engine == instance.engine
-                        && b.download_url.as_deref().is_some_and(|u| u.ends_with(".zip") || u.ends_with(".tar.gz"))
+                        && b.download_url.as_deref().is_some_and(is_real_archive_url)
                 })
             })
             .cloned()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
+            .ok_or_else(|| match refresh_err {
+                Some(err) => anyhow::anyhow!(
+                    "No downloadable release archive found for engine '{}' (release check failed: {err}). Import a local binary or check your connection.",
+                    instance.engine
+                ),
+                None => anyhow::anyhow!(
                     "No downloadable release archive found for engine '{}'. Import a local binary or check releases.",
                     instance.engine
-                )
+                ),
             })?;
 
         self.download_build_verified(&candidate.id)?;
@@ -298,12 +306,154 @@ impl LauncherService {
         Ok(())
     }
 
+    /// Polls any active game process for exit, records play time, and logs exit status hints.
+    pub fn poll_active_game(&mut self) -> Option<(String, Option<i32>, u64)> {
+        let proc = self.active_game.as_mut()?;
+        match proc.try_wait() {
+            Ok(Some(status)) => {
+                let proc = self.active_game.take().expect("active_game was Some");
+                let elapsed = proc.elapsed_secs();
+                let code = status.code();
+                if let Some(inst) = self
+                    .instances
+                    .instances
+                    .iter_mut()
+                    .find(|i| i.id == proc.instance_id)
+                {
+                    inst.play_time_secs += elapsed;
+                    inst.last_played = Some(Utc::now());
+                }
+                match code {
+                    Some(0) => self.log(
+                        LogLevel::Info,
+                        "launcher",
+                        format!("Game exited normally after {elapsed}s."),
+                    ),
+                    Some(2) => self.log(
+                        LogLevel::Error,
+                        "launcher",
+                        "Game refused command-line options (exit code 2). Check Console output for the rejected flag.",
+                    ),
+                    Some(c) if c == 1 || c == 101 => self.log(
+                        LogLevel::Error,
+                        "launcher",
+                        format!("Game stopped with an error/panic (exit code {c}). Check Console output and crash-reports/."),
+                    ),
+                    _ => self.log(
+                        LogLevel::Warn,
+                        "launcher",
+                        format!("Game exited with status {status} after {elapsed}s."),
+                    ),
+                }
+                let _ = self.save_all();
+                Some((proc.instance_id, code, elapsed))
+            }
+            Ok(None) => None,
+            Err(err) => {
+                let proc = self.active_game.take().expect("active_game was Some");
+                let elapsed = proc.elapsed_secs();
+                self.log(
+                    LogLevel::Error,
+                    "launcher",
+                    format!("Failed to poll game process status: {err}"),
+                );
+                Some((proc.instance_id, None, elapsed))
+            }
+        }
+    }
+
     pub fn stop_active_game(&mut self) -> Result<()> {
         if let Some(mut proc) = self.active_game.take() {
+            let elapsed = proc.elapsed_secs();
+            let inst_id = proc.instance_id.clone();
             proc.stop()?;
+            if let Some(inst) = self
+                .instances
+                .instances
+                .iter_mut()
+                .find(|i| i.id == inst_id)
+            {
+                inst.play_time_secs += elapsed;
+                inst.last_played = Some(Utc::now());
+            }
+            let _ = self.save_all();
             self.log(LogLevel::Info, "launcher", "Stopped running game process.");
         }
         Ok(())
+    }
+
+    /// Starts a managed dedicated server process in the background and streams its output to Console.
+    pub fn start_server(&mut self, server_id: &str) -> Result<()> {
+        if let Some(proc) = self.active_servers.get_mut(server_id)
+            && proc.is_running()
+        {
+            anyhow::bail!("Server '{server_id}' is already running");
+        }
+        self.active_servers.remove(server_id);
+
+        let srv = self
+            .servers
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Server not found: {server_id}"))?;
+        let adapter = self
+            .engines
+            .get(&srv.engine)
+            .ok_or_else(|| anyhow::anyhow!("Engine adapter not registered: {}", srv.engine))?;
+        let build = self
+            .builds
+            .latest_for(&srv.engine, BuildChannel::Stable)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", srv.engine))?;
+
+        let cmd = adapter.build_server_command(&srv.server_dir, &build, srv.settings.port)?;
+        let proc = RunningProcess::spawn(server_id, &cmd, Arc::clone(&self.console))?;
+        self.active_servers.insert(server_id.to_string(), proc);
+        if let Some(srv_mut) = self.servers.servers.iter_mut().find(|s| s.id == server_id) {
+            srv_mut.status = ServerStatus::Running;
+        }
+        let _ = self.save_all();
+        Ok(())
+    }
+
+    /// Stops a running managed dedicated server process.
+    pub fn stop_server(&mut self, server_id: &str) -> Result<()> {
+        if let Some(mut proc) = self.active_servers.remove(server_id) {
+            proc.stop()?;
+            self.log(LogLevel::Info, "servers", format!("Stopped server '{server_id}'."));
+        }
+        if let Some(srv_mut) = self.servers.servers.iter_mut().find(|s| s.id == server_id) {
+            srv_mut.status = ServerStatus::Stopped;
+        }
+        let _ = self.save_all();
+        Ok(())
+    }
+
+    /// Checks running server processes for unexpected exits and updates their status.
+    pub fn refresh_server_statuses(&mut self) -> bool {
+        let mut exited: Vec<(String, bool)> = Vec::new();
+        for (id, proc) in &mut self.active_servers {
+            if let Ok(Some(status)) = proc.try_wait() {
+                exited.push((id.clone(), status.success()));
+            }
+        }
+        if exited.is_empty() {
+            return false;
+        }
+        for (id, ok) in exited {
+            self.active_servers.remove(&id);
+            if let Some(srv_mut) = self.servers.servers.iter_mut().find(|s| s.id == id) {
+                srv_mut.status = if ok {
+                    ServerStatus::Stopped
+                } else {
+                    ServerStatus::Crashed
+                };
+            }
+        }
+        let _ = self.save_all();
+        true
     }
 
     /// Verifies a mod's local SHA-256 hashsum against its expected digest (or computes it).
@@ -339,8 +489,8 @@ impl LauncherService {
         Ok(opened)
     }
 
-    /// Scrubs private paths/usernames/player names and uploads the console log to mclo.gs.
-    pub fn share_scrubbed_log(&self) -> Result<String> {
+    /// Extracts privacy-scrubbed console log text ready to upload to mclo.gs.
+    pub fn export_scrubbed_log(&self) -> Result<String> {
         let names: Vec<String> = self
             .profiles
             .profiles
@@ -353,6 +503,12 @@ impl LauncherService {
             .lock()
             .map_err(|_| anyhow::anyhow!("Console lock poisoned"))?
             .export_scrubbed(&refs);
+        Ok(scrubbed)
+    }
+
+    /// Scrubs private paths/usernames/player names and uploads the console log to mclo.gs.
+    pub fn share_scrubbed_log(&self) -> Result<String> {
+        let scrubbed = self.export_scrubbed_log()?;
         let url = upload_scrubbed_log_to_mclogs(&scrubbed)?;
         self.log(
             LogLevel::Info,
@@ -365,10 +521,10 @@ impl LauncherService {
     pub fn discover_mods(&self, query: &str, kind: ModKind, engine: &EngineId) -> Vec<ModEntry> {
         let mut results = Vec::new();
         for provider in &self.mod_providers {
-            if provider.supported_kinds().contains(&kind) {
-                if let Ok(items) = provider.search(query, kind, engine) {
-                    results.extend(items);
-                }
+            if provider.supported_kinds().contains(&kind)
+                && let Ok(items) = provider.search(query, kind, engine)
+            {
+                results.extend(items);
             }
         }
         results
@@ -380,6 +536,24 @@ impl LauncherService {
 
     pub fn installed_mods(&self, instance: &Instance, kind: ModKind) -> Vec<ModEntry> {
         scan_installed(&instance.game_dir, &instance.engine, kind)
+    }
+
+    /// Scans all mod/pack directories for `instance` without eager SHA-256 hashing.
+    pub fn installed_all_mods(&self, instance: &Instance) -> Vec<ModEntry> {
+        let mut items = Vec::new();
+        for kind in [
+            ModKind::NativeMod,
+            ModKind::ResourcePack,
+            ModKind::ShaderPack,
+            ModKind::DataPack,
+        ] {
+            items.extend(scan_installed_metadata(
+                &instance.game_dir,
+                &instance.engine,
+                kind,
+            ));
+        }
+        items
     }
 
     pub fn worlds_for_selected(&self) -> Vec<WorldSummary> {

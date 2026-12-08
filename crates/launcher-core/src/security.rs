@@ -4,9 +4,8 @@ use anyhow::{Result, bail};
 use sha2::{Digest, Sha256, Sha512};
 use std::fs::File;
 use std::io::Read;
-use std::net::IpAddr;
 use std::path::Path;
-use url::Url;
+use url::{Host, Url};
 
 /// Trusted HTTPS hosts allowed for launcher downloads, API queries, and external links.
 pub const ALLOWED_HOSTS: &[&str] = &[
@@ -27,8 +26,8 @@ pub const ALLOWED_HOSTS: &[&str] = &[
     "virustotal.com",
 ];
 
-/// Verifies that a URL uses HTTPS, has no embedded credentials, is not a raw IP address,
-/// and belongs to [`ALLOWED_HOSTS`].
+/// Verifies that a URL uses HTTPS, has no embedded credentials, is not a raw IPv4/IPv6 address,
+/// uses standard port 443, and belongs to [`ALLOWED_HOSTS`].
 pub fn verify_safe_url(raw_url: &str) -> Result<Url> {
     let parsed = Url::parse(raw_url.trim())
         .map_err(|e| anyhow::anyhow!("Invalid URL '{raw_url}': {e}"))?;
@@ -39,15 +38,20 @@ pub fn verify_safe_url(raw_url: &str) -> Result<Url> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("Blocked URL with embedded credentials");
     }
-
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("Blocked URL without host"))?
-        .to_ascii_lowercase();
-
-    if host.parse::<IpAddr>().is_ok() {
-        bail!("Blocked direct IP address URL: {host}");
+    if parsed.port().is_some_and(|p| p != 443) {
+        bail!(
+            "Blocked non-standard HTTPS port: {}",
+            parsed.port().unwrap_or_default()
+        );
     }
+
+    let host = match parsed.host() {
+        Some(Host::Ipv4(ip)) => bail!("Blocked direct IPv4 address URL: {ip}"),
+        Some(Host::Ipv6(ip)) => bail!("Blocked direct IPv6 address URL: {ip}"),
+        Some(Host::Domain(domain)) => domain.to_ascii_lowercase(),
+        None => bail!("Blocked URL without host"),
+    };
+
     if host.starts_with("xn--") || host.contains(".xn--") {
         bail!("Blocked punycode/IDN host for phishing protection: {host}");
     }
@@ -153,8 +157,8 @@ pub fn open_safe_url_in_browser(raw_url: &str) -> Result<String> {
     let status = std::process::Command::new("open").arg(&url_str).spawn();
 
     #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &url_str])
+    let status = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url_str])
         .spawn();
 
     status.map_err(|e| anyhow::anyhow!("Failed to open browser for {url_str}: {e}"))?;
@@ -188,6 +192,8 @@ mod tests {
         assert!(verify_safe_url("https://evil.example.com/mod.smod").is_err());
         assert!(verify_safe_url("https://user:pass@github.com/repo").is_err());
         assert!(verify_safe_url("https://127.0.0.1/payload").is_err());
+        assert!(verify_safe_url("https://[::1]/payload").is_err());
+        assert!(verify_safe_url("https://github.com:8443/sunrise-org/sunrise").is_err());
     }
 
     #[test]
