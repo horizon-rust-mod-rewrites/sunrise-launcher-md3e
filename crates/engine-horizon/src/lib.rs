@@ -248,13 +248,30 @@ impl ModProvider for HorizonModProvider {
             },
         ];
 
-        Ok(catalog
+        let mut merged = catalog;
+        if (!q.is_empty() || matches!(kind, ModKind::NativeMod | ModKind::ContentMod))
+            && let Ok(live) = launcher_core::net::fetch_horizon_mod_registry(engine)
+            && !live.is_empty()
+        {
+            let mut seen: std::collections::HashSet<String> =
+                live.iter().map(|m| m.id.clone()).collect();
+            let mut combined = live;
+            for item in merged {
+                if seen.insert(item.id.clone()) {
+                    combined.push(item);
+                }
+            }
+            merged = combined;
+        }
+
+        Ok(merged
             .into_iter()
             .filter(|m| m.kind == kind)
             .filter(|m| {
                 q.is_empty()
                     || m.name.to_ascii_lowercase().contains(&q)
                     || m.summary.to_ascii_lowercase().contains(&q)
+                    || m.id.to_ascii_lowercase().contains(&q)
             })
             .collect())
     }

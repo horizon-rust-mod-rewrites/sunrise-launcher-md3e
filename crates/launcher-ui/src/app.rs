@@ -427,7 +427,7 @@ impl LauncherApp {
         .detach();
     }
 
-    /// Fetches live Sunrise mod registry entries on a background OS thread.
+    /// Fetches live mod registry entries for the active engine (Sunrise or Horizon) on a background OS thread.
     pub fn start_background_sunrise_registry(
         &mut self,
         engine: EngineId,
@@ -436,12 +436,17 @@ impl LauncherApp {
         if self.is_searching_modrinth {
             return;
         }
+        let engine_label = if engine.as_str() == "horizon" {
+            "Horizon"
+        } else {
+            "Sunrise"
+        };
         self.is_searching_modrinth = true;
-        self.set_status("Fetching live Sunrise Mod Registry...", cx);
+        self.set_status(format!("Fetching live {engine_label} Mod Registry..."), cx);
 
         let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<ModEntry>, String>>();
         std::thread::spawn(move || {
-            let outcome = launcher_core::net::fetch_sunrise_mod_registry(&engine)
+            let outcome = launcher_core::net::fetch_engine_mod_registry(&engine)
                 .map_err(|e| e.to_string());
             let _ = tx.send(outcome);
         });
@@ -457,12 +462,12 @@ impl LauncherApp {
                                     let n = results.len();
                                     app.live_registry_results = results;
                                     app.set_status(
-                                        format!("Loaded {n} mod(s) from Sunrise Registry."),
+                                        format!("Loaded {n} mod(s) from {engine_label} Registry."),
                                         cx,
                                     );
                                 }
                                 Err(err) => {
-                                    app.set_status(format!("Sunrise registry fetch failed: {err}"), cx);
+                                    app.set_status(format!("{engine_label} registry fetch failed: {err}"), cx);
                                 }
                             }
                         });

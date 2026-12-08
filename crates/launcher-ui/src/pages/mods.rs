@@ -37,13 +37,20 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
 
     let entries: Vec<_> = if !app.live_modrinth_results.is_empty() && is_modrinth_tab {
         app.live_modrinth_results.clone()
-    } else if !app.live_registry_results.is_empty() && app.mods_tab == "discover" {
+    } else if app.mods_tab == "discover"
+        && app
+            .live_registry_results
+            .iter()
+            .any(|m| m.compatible_engines.contains(&active_engine))
+    {
         app.live_registry_results
             .iter()
+            .filter(|m| m.compatible_engines.contains(&active_engine))
             .filter(|m| {
                 q_lower.is_empty()
                     || m.name.to_ascii_lowercase().contains(&q_lower)
                     || m.summary.to_ascii_lowercase().contains(&q_lower)
+                    || m.id.to_ascii_lowercase().contains(&q_lower)
             })
             .cloned()
             .collect()

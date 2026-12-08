@@ -636,63 +636,69 @@ pub fn resolve_modrinth_download(project_id: &str) -> Result<(String, String, Op
     ))
 }
 
-/// Fetches the live Sunrise Mod Registry from `https://sunrise-org.github.io/sunrise-mods/index.json`.
-pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
-    let url = "https://sunrise-org.github.io/sunrise-mods/index.json";
+fn parse_mod_kind(kind_str: &str) -> ModKind {
+    match kind_str.to_ascii_lowercase().as_str() {
+        "native" | "native_mod" | "native-mod" => ModKind::NativeMod,
+        "resourcepack" | "resource_pack" | "resource-pack" => ModKind::ResourcePack,
+        "shader" | "shaderpack" | "shader_pack" | "shader-pack" => ModKind::ShaderPack,
+        "datapack" | "data_pack" | "data-pack" => ModKind::DataPack,
+        _ => ModKind::ContentMod,
+    }
+}
+
+/// Fetches the live Horizon Mod Registry from `https://dl.playhorizon.dev/mods/index.json`.
+pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
+    let url = "https://dl.playhorizon.dev/mods/index.json";
     let resp = safe_get(url, None, 20)?;
     let val: serde_json::Value = resp.into_json()?;
+    let mirror_base = val["mirror_base"]
+        .as_str()
+        .unwrap_or("https://dl.playhorizon.dev/mods")
+        .trim_end_matches('/');
     let items = val
         .get("mods")
-        .or_else(|| val.get("projects"))
-        .or_else(|| val.get("entries"))
         .and_then(|v| v.as_array())
-        .or_else(|| val.as_array())
         .cloned()
         .unwrap_or_default();
 
     let mut out = Vec::new();
     for item in items {
-        let id = item["id"]
-            .as_str()
-            .or_else(|| item["slug"].as_str())
-            .unwrap_or("")
-            .to_string();
-        let name = item["name"]
-            .as_str()
-            .or_else(|| item["title"].as_str())
-            .unwrap_or(&id)
-            .to_string();
+        let id = item["id"].as_str().unwrap_or("").to_string();
+        let name = item["name"].as_str().unwrap_or(&id).to_string();
         if id.is_empty() && name.is_empty() {
             continue;
         }
-        let kind_str = item["kind"]
+        let kind = parse_mod_kind(item["kind"].as_str().unwrap_or("native-mod"));
+        let download_url = item["file"]
             .as_str()
-            .or_else(|| item["type"].as_str())
-            .unwrap_or("content");
-        let kind = match kind_str.to_ascii_lowercase().as_str() {
-            "native" | "native_mod" => ModKind::NativeMod,
-            "resourcepack" | "resource_pack" => ModKind::ResourcePack,
-            "shader" | "shaderpack" | "shader_pack" => ModKind::ShaderPack,
-            "datapack" | "data_pack" => ModKind::DataPack,
-            _ => ModKind::ContentMod,
-        };
-        let download_url = item["download_url"]
-            .as_str()
-            .or_else(|| item["url"].as_str())
-            .filter(|u| verify_safe_url(u).is_ok())
-            .map(str::to_string);
+            .map(|f| format!("{mirror_base}/files/{}", f.trim_start_matches('/')))
+            .or_else(|| {
+                item["download_url"]
+                    .as_str()
+                    .or_else(|| item["url"].as_str())
+                    .map(str::to_string)
+            })
+            .filter(|u| verify_safe_url(u).is_ok());
+        let author = item["authors"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .or_else(|| item["author"].as_str())
+            .unwrap_or("horizon-community")
+            .to_string();
+
         out.push(ModEntry {
             id: if id.is_empty() { sanitize_path_segment(&name) } else { id },
             name,
             summary: item["summary"]
                 .as_str()
                 .or_else(|| item["description"].as_str())
-                .unwrap_or("Sunrise mod registry entry")
+                .unwrap_or("Horizon mod registry entry")
                 .to_string(),
             version: item["version"].as_str().unwrap_or("latest").to_string(),
-            author: item["author"].as_str().unwrap_or("sunrise-community").to_string(),
+            author,
             kind,
-            source: "Sunrise Registry".into(),
+            source: "Horizon Registry".into(),
             compatible_engines: vec![engine.clone()],
             enabled: false,
             installed_path: None,
@@ -703,6 +709,107 @@ pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
         });
     }
     Ok(out)
+}
+
+/// Fetches the live Sunrise Mod Registry from `https://sunrise-org.github.io/sunrise-mods/v2/index.signed`
+/// (or Horizon's registry when `engine` is `"horizon"`).
+pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
+    if engine.as_str() == "horizon" {
+        return fetch_horizon_mod_registry(engine);
+    }
+    let url = "https://sunrise-org.github.io/sunrise-mods/v2/index.signed";
+    let raw_bytes = fetch_safe_bytes(url, 20)?;
+    let raw_text = String::from_utf8_lossy(&raw_bytes);
+    let json_start = raw_text
+        .find('{')
+        .ok_or_else(|| anyhow::anyhow!("Sunrise registry response did not contain JSON"))?;
+    let val: serde_json::Value = serde_json::from_str(&raw_text[json_start..])?;
+    let items = val
+        .get("projects")
+        .or_else(|| val.get("mods"))
+        .or_else(|| val.get("entries"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for item in items {
+        let id = item["slug"]
+            .as_str()
+            .or_else(|| item["id"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let name = item["name"]
+            .as_str()
+            .or_else(|| item["title"].as_str())
+            .unwrap_or(&id)
+            .to_string();
+        if id.is_empty() && name.is_empty() {
+            continue;
+        }
+        let kind = parse_mod_kind(
+            item["kind"]
+                .as_str()
+                .or_else(|| item["type"].as_str())
+                .unwrap_or("native-mod"),
+        );
+        let latest_release = item["releases"]
+            .as_array()
+            .and_then(|arr| arr.last());
+        let download_url = latest_release
+            .and_then(|r| r["file"]["url"].as_str())
+            .or_else(|| item["download_url"].as_str())
+            .or_else(|| item["url"].as_str())
+            .filter(|u| verify_safe_url(u).is_ok())
+            .map(str::to_string);
+        let version = latest_release
+            .and_then(|r| r["version"].as_str())
+            .or_else(|| item["version"].as_str())
+            .unwrap_or("latest")
+            .to_string();
+        let sha256 = latest_release
+            .and_then(|r| r["file"]["sha256"].as_str())
+            .or_else(|| item["sha256"].as_str())
+            .map(str::to_string);
+        let author = item["authors"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .or_else(|| item["author"].as_str())
+            .unwrap_or("sunrise-community")
+            .to_string();
+
+        out.push(ModEntry {
+            id: if id.is_empty() { sanitize_path_segment(&name) } else { id },
+            name,
+            summary: item["summary"]
+                .as_str()
+                .or_else(|| item["description"].as_str())
+                .unwrap_or("Sunrise mod registry entry")
+                .to_string(),
+            version,
+            author,
+            kind,
+            source: "Sunrise Registry".into(),
+            compatible_engines: vec![engine.clone()],
+            enabled: false,
+            installed_path: None,
+            download_url,
+            sha256,
+            sha512: item["sha512"].as_str().map(str::to_string),
+            update_available: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Dispatches to the live mod registry for the given engine (`horizon` or `sunrise`).
+pub fn fetch_engine_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
+    if engine.as_str() == "horizon" {
+        fetch_horizon_mod_registry(engine)
+    } else {
+        fetch_sunrise_mod_registry(engine)
+    }
 }
 
 /// Downloads and installs a [`ModEntry`] into `<instance_game_dir>/<kind_folder>/`,
