@@ -2,8 +2,8 @@
 //! extracts the platform archive, replaces the running executable in place, and restarts).
 
 use crate::net::{
-    download_verified_file, ensure_executable_permissions, fetch_safe_bytes, filename_from_url,
-    safe_get, sanitize_path_segment, validate_tar_entries,
+    download_verified_file_with_auth, ensure_executable_permissions, fetch_safe_bytes_with_auth,
+    filename_from_url, safe_get_with_auth, sanitize_path_segment, validate_tar_entries,
 };
 use crate::security::verify_safe_url;
 use anyhow::{Result, bail};
@@ -21,6 +21,7 @@ pub struct LauncherUpdateInfo {
     pub download_url: String,
     pub asset_name: String,
     pub sha256: Option<String>,
+    pub requires_auth: bool,
 }
 
 #[derive(Deserialize)]
@@ -35,8 +36,36 @@ struct GhRelease {
 #[derive(Deserialize)]
 struct GhAsset {
     name: String,
+    url: String,
     browser_download_url: String,
     digest: Option<String>,
+}
+
+/// Resolves an optional GitHub token from an explicit setting, `GITHUB_TOKEN` / `GH_TOKEN`,
+/// or `gh auth token` if the GitHub CLI is installed and signed in.
+pub fn resolve_github_token(explicit_token: Option<&str>) -> Option<String> {
+    if let Some(tok) = explicit_token.map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(tok.to_string());
+    }
+    for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let output = std::process::Command::new("gh")
+        .args(["auth", "token"])
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let tok = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 fn platform_archive_names() -> &'static [&'static str] {
@@ -71,8 +100,13 @@ fn cli_binary_name() -> &'static str {
     }
 }
 
-fn lookup_sha256_in_sums(sums_url: &str, asset_name: &str) -> Option<String> {
-    let bytes = fetch_safe_bytes(sums_url, 15).ok()?;
+fn lookup_sha256_in_sums(
+    sums_url: &str,
+    asset_name: &str,
+    accept: Option<&str>,
+    token: Option<&str>,
+) -> Option<String> {
+    let bytes = fetch_safe_bytes_with_auth(sums_url, accept, token, 15).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -90,9 +124,39 @@ fn lookup_sha256_in_sums(sums_url: &str, asset_name: &str) -> Option<String> {
 /// Checks GitHub Releases for the latest downloadable `sunrise-launcher-md3e` build
 /// for the current operating system.
 pub fn check_launcher_update() -> Result<LauncherUpdateInfo> {
-    let resp = safe_get(REPO_RELEASES_API, Some("application/vnd.github+json"), 30)?;
+    check_launcher_update_with_token(None)
+}
+
+/// Checks GitHub Releases for the latest downloadable `sunrise-launcher-md3e` build
+/// using an optional explicit GitHub token (falling back to `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`).
+pub fn check_launcher_update_with_token(explicit_token: Option<&str>) -> Result<LauncherUpdateInfo> {
+    let token = resolve_github_token(explicit_token);
+    let resp = match safe_get_with_auth(
+        REPO_RELEASES_API,
+        Some("application/vnd.github+json"),
+        token.as_deref(),
+        30,
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("404") {
+                if token.is_none() {
+                    bail!(
+                        "GitHub returned 404 for horizon-rust-mod-rewrites/sunrise-launcher-md3e/releases. The repository is private — sign in with `gh auth login`, set GITHUB_TOKEN, or paste a GitHub token in Settings -> Launcher Updates."
+                    );
+                } else {
+                    bail!(
+                        "GitHub returned 404 for releases even with a token. Ensure your token has read access to horizon-rust-mod-rewrites/sunrise-launcher-md3e."
+                    );
+                }
+            }
+            return Err(err);
+        }
+    };
     let releases: Vec<GhRelease> = resp.into_json()?;
     let targets = platform_archive_names();
+    let use_api_asset = token.is_some();
 
     for rel in releases {
         if rel.draft {
@@ -104,7 +168,12 @@ pub fn check_launcher_update() -> Result<LauncherUpdateInfo> {
         else {
             continue;
         };
-        if verify_safe_url(&asset.browser_download_url).is_err() {
+        let download_url = if use_api_asset {
+            &asset.url
+        } else {
+            &asset.browser_download_url
+        };
+        if verify_safe_url(download_url).is_err() {
             continue;
         }
 
@@ -119,18 +188,26 @@ pub fn check_launcher_update() -> Result<LauncherUpdateInfo> {
                 .assets
                 .iter()
                 .find(|a| a.name == "SHA256SUMS.txt" || a.name == format!("{}.sha256", asset.name))
-            && verify_safe_url(&sums.browser_download_url).is_ok()
         {
-            sha256 = lookup_sha256_in_sums(&sums.browser_download_url, &asset.name);
+            let sums_url = if use_api_asset {
+                &sums.url
+            } else {
+                &sums.browser_download_url
+            };
+            if verify_safe_url(sums_url).is_ok() {
+                let accept = use_api_asset.then_some("application/octet-stream");
+                sha256 = lookup_sha256_in_sums(sums_url, &asset.name, accept, token.as_deref());
+            }
         }
 
         return Ok(LauncherUpdateInfo {
             tag: rel.tag_name.clone(),
             name: rel.name.unwrap_or_else(|| rel.tag_name.clone()),
             published_at: rel.published_at,
-            download_url: asset.browser_download_url.clone(),
+            download_url: download_url.clone(),
             asset_name: asset.name.clone(),
             sha256,
+            requires_auth: use_api_asset,
         });
     }
 
@@ -266,17 +343,38 @@ pub fn download_and_install_update(
     info: &LauncherUpdateInfo,
     data_root: &Path,
 ) -> Result<PathBuf> {
+    download_and_install_update_with_token(info, data_root, None)
+}
+
+pub fn download_and_install_update_with_token(
+    info: &LauncherUpdateInfo,
+    data_root: &Path,
+    explicit_token: Option<&str>,
+) -> Result<PathBuf> {
     let current_exe = std::env::current_exe()?;
     let safe_tag = sanitize_path_segment(&info.tag);
     let update_dir = data_root.join("self-update").join(safe_tag);
-    let archive_name = filename_from_url(&info.download_url);
+    let archive_name = if info.asset_name.trim().is_empty() {
+        filename_from_url(&info.download_url)
+    } else {
+        sanitize_path_segment(&info.asset_name)
+    };
     let archive_path = update_dir.join(archive_name);
 
-    download_verified_file(
+    let token = if info.requires_auth {
+        resolve_github_token(explicit_token)
+    } else {
+        None
+    };
+    let accept = info.requires_auth.then_some("application/octet-stream");
+
+    download_verified_file_with_auth(
         &info.download_url,
         &archive_path,
         info.sha256.as_deref(),
         None,
+        accept,
+        token.as_deref(),
     )?;
 
     let extract_dir = update_dir.join("extracted");

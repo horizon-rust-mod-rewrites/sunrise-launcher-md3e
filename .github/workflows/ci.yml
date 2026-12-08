@@ -114,7 +114,12 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [test-core, build-ui]
-    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    if: >-
+      always() &&
+      needs.test-core.result == 'success' &&
+      needs.build-ui.result != 'cancelled' &&
+      github.event_name == 'push' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     permissions:
       contents: write

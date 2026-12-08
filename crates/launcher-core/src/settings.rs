@@ -50,6 +50,8 @@ pub struct LauncherSettings {
     pub minecraft_install_dir: Option<PathBuf>,
     pub close_launcher_on_play: bool,
     pub telemetry_enabled: bool,
+    #[serde(default)]
+    pub github_token: Option<String>,
 }
 
 impl Default for LauncherSettings {
@@ -61,6 +63,7 @@ impl Default for LauncherSettings {
             minecraft_install_dir: None,
             close_launcher_on_play: false,
             telemetry_enabled: false,
+            github_token: None,
         }
     }
 }

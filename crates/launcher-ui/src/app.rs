@@ -83,7 +83,10 @@ pub struct LauncherApp {
     pub is_uploading_log: bool,
     pub is_preparing: bool,
     pub is_installing_mod: bool,
+    pub is_checking_launcher_update: bool,
     pub is_updating_launcher: bool,
+    pub available_launcher_update: Option<launcher_core::self_update::LauncherUpdateInfo>,
+    pub launcher_update_status: Option<String>,
     pub theme_animating: bool,
     pub game_monitor_active: bool,
     pub cached_installed_mods: Vec<ModEntry>,
@@ -97,6 +100,7 @@ pub struct LauncherApp {
     pub skin_path_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub instance_name_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub mc_dir_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub github_token_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub build_path_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub relocate_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub server_motd_input: gpui::Entity<gpui_kit::base::input::InputState>,
@@ -119,6 +123,7 @@ impl LauncherApp {
         let skin_path_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let instance_name_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let mc_dir_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let github_token_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let build_path_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let relocate_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let server_motd_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
@@ -139,7 +144,10 @@ impl LauncherApp {
             is_uploading_log: false,
             is_preparing: false,
             is_installing_mod: false,
+            is_checking_launcher_update: false,
             is_updating_launcher: false,
+            available_launcher_update: None,
+            launcher_update_status: None,
             theme_animating: false,
             game_monitor_active: false,
             cached_installed_mods,
@@ -153,6 +161,7 @@ impl LauncherApp {
             skin_path_input,
             instance_name_input,
             mc_dir_input,
+            github_token_input,
             build_path_input,
             relocate_input,
             server_motd_input,
@@ -654,22 +663,100 @@ impl LauncherApp {
         .detach();
     }
 
-    /// Checks GitHub Releases for a newer launcher build, verifies SHA-256, replaces the
-    /// running executable in place, and restarts into the updated binary.
-    pub fn start_background_self_update(&mut self, cx: &mut Context<Self>) {
-        if self.is_updating_launcher {
+    /// Checks GitHub Releases for a newer launcher build without installing or restarting.
+    pub fn start_background_check_launcher_update(&mut self, cx: &mut Context<Self>) {
+        if self.is_checking_launcher_update || self.is_updating_launcher {
+            self.set_status("Launcher update check/install is already in progress...", cx);
+            return;
+        }
+        self.is_checking_launcher_update = true;
+        self.launcher_update_status = Some("Checking GitHub Releases...".into());
+        self.set_status("Checking GitHub Releases for launcher update...", cx);
+
+        let token = self.service.settings.github_token.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<
+            Result<launcher_core::self_update::LauncherUpdateInfo, String>,
+        >();
+        std::thread::spawn(move || {
+            let outcome = launcher_core::self_update::check_launcher_update_with_token(
+                token.as_deref(),
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_checking_launcher_update = false;
+                            match result {
+                                Ok(info) => {
+                                    let summary = format!(
+                                        "Update available: {} ({})",
+                                        info.name, info.asset_name
+                                    );
+                                    app.launcher_update_status = Some(summary.clone());
+                                    app.available_launcher_update = Some(info);
+                                    app.set_status(summary, cx);
+                                }
+                                Err(err) => {
+                                    app.available_launcher_update = None;
+                                    app.launcher_update_status =
+                                        Some(format!("Update check failed: {err}"));
+                                    app.set_status(format!("Launcher update check failed: {err}"), cx);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_checking_launcher_update = false;
+                            app.launcher_update_status =
+                                Some("Update check worker exited unexpectedly.".into());
+                            app.set_status("Launcher update check worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Downloads, SHA-256 verifies, replaces the running executable in place, and restarts
+    /// into the previously checked launcher update.
+    pub fn start_background_install_launcher_update(&mut self, cx: &mut Context<Self>) {
+        if self.is_updating_launcher || self.is_checking_launcher_update {
             self.set_status("Launcher update is already in progress...", cx);
             return;
         }
+        let Some(info) = self.available_launcher_update.clone() else {
+            self.set_status("Check for updates first before updating.", cx);
+            return;
+        };
+
         self.is_updating_launcher = true;
-        self.set_status("Checking GitHub Releases for launcher update...", cx);
+        self.launcher_update_status = Some(format!("Downloading {}...", info.asset_name));
+        self.set_status(format!("Downloading launcher update {}...", info.name), cx);
 
         let data_root = self.service.data_root();
+        let token = self.service.settings.github_token.clone();
         let (tx, rx) = std::sync::mpsc::channel::<Result<(String, std::path::PathBuf), String>>();
         std::thread::spawn(move || {
             let outcome = (|| -> anyhow::Result<(String, std::path::PathBuf)> {
-                let info = launcher_core::self_update::check_launcher_update()?;
-                let exe = launcher_core::self_update::download_and_install_update(&info, &data_root)?;
+                let exe = launcher_core::self_update::download_and_install_update_with_token(
+                    &info,
+                    &data_root,
+                    token.as_deref(),
+                )?;
                 Ok((info.tag, exe))
             })()
             .map_err(|e| e.to_string());
@@ -684,6 +771,8 @@ impl LauncherApp {
                             app.is_updating_launcher = false;
                             match result {
                                 Ok((tag, exe)) => {
+                                    app.launcher_update_status =
+                                        Some(format!("Updated to {tag}! Restarting..."));
                                     app.set_status(
                                         format!("Updated launcher to {tag}! Restarting..."),
                                         cx,
@@ -698,6 +787,8 @@ impl LauncherApp {
                                     }
                                 }
                                 Err(err) => {
+                                    app.launcher_update_status =
+                                        Some(format!("Launcher update failed: {err}"));
                                     app.set_status(format!("Launcher update failed: {err}"), cx);
                                 }
                             }
@@ -712,6 +803,8 @@ impl LauncherApp {
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let _ = this.update(cx, |app, cx| {
                             app.is_updating_launcher = false;
+                            app.launcher_update_status =
+                                Some("Launcher update worker exited unexpectedly.".into());
                             app.set_status("Launcher update worker exited unexpectedly.", cx);
                         });
                         break;

@@ -377,7 +377,9 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     .child(section_title("launcher-update-title", "Launcher Updates"))
                     .child(supporting_info(
                         "launcher-update-desc",
-                        "Downloads the latest release from GitHub, verifies its SHA-256 checksum, replaces this executable in place, and restarts automatically.",
+                        app.launcher_update_status.as_deref().unwrap_or(
+                            "Check GitHub Releases for a newer build, then update and restart when ready.",
+                        ),
                     ))
                     .child(
                         div()
@@ -386,11 +388,64 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .items_center()
                             .gap(rem(0.5))
                             .child(
+                                div().w(px(300.0)).child(
+                                    TextField::new("github-token-field", &app.github_token_input)
+                                        .variant(TextFieldVariant::Outlined)
+                                        .placeholder("Optional GitHub token (for private repo)..."),
+                                ),
+                            )
+                            .child(
+                                MaterialButton::new("github-token-save-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let raw = this
+                                            .github_token_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        this.service.settings.github_token = if raw.is_empty() {
+                                            None
+                                        } else {
+                                            Some(raw)
+                                        };
+                                        let _ = this.service.save_all();
+                                        this.set_status("Saved GitHub update token.", cx);
+                                    }))
+                                    .child("Save Token"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(0.5))
+                            .child(
+                                MaterialButton::new("launcher-check-update-btn")
+                                    .variant(ButtonVariant::Outlined)
+                                    .disabled(
+                                        app.is_checking_launcher_update || app.is_updating_launcher,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_background_check_launcher_update(cx);
+                                    }))
+                                    .child(if app.is_checking_launcher_update {
+                                        "Checking..."
+                                    } else {
+                                        "Check for Updates"
+                                    }),
+                            )
+                            .child(
                                 MaterialButton::new("launcher-self-update-btn")
                                     .variant(ButtonVariant::Filled)
-                                    .disabled(app.is_updating_launcher)
+                                    .disabled(
+                                        app.available_launcher_update.is_none()
+                                            || app.is_checking_launcher_update
+                                            || app.is_updating_launcher,
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_background_self_update(cx);
+                                        this.start_background_install_launcher_update(cx);
                                     }))
                                     .child(if app.is_updating_launcher {
                                         "Updating Launcher..."

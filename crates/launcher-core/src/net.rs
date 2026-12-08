@@ -35,13 +35,27 @@ fn safe_http_agent(read_timeout_secs: u64) -> ureq::Agent {
 }
 
 pub(crate) fn safe_get(url: &str, accept: Option<&str>, read_timeout_secs: u64) -> Result<ureq::Response> {
+    safe_get_with_auth(url, accept, None, read_timeout_secs)
+}
+
+pub(crate) fn safe_get_with_auth(
+    url: &str,
+    accept: Option<&str>,
+    bearer_token: Option<&str>,
+    read_timeout_secs: u64,
+) -> Result<ureq::Response> {
     let agent = safe_http_agent(read_timeout_secs);
     let mut current = verify_safe_url(url)?;
 
-    for _ in 0..=MAX_REDIRECT_HOPS {
+    for hop in 0..=MAX_REDIRECT_HOPS {
         let mut req = agent.get(current.as_str()).set("User-Agent", USER_AGENT);
         if let Some(acc) = accept {
             req = req.set("Accept", acc);
+        }
+        if hop == 0
+            && let Some(tok) = bearer_token.map(str::trim).filter(|t| !t.is_empty())
+        {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
         }
         let resp = req.call()?;
         let status = resp.status();
@@ -65,8 +79,17 @@ pub(crate) fn safe_get(url: &str, accept: Option<&str>, read_timeout_secs: u64) 
 }
 
 pub(crate) fn fetch_safe_bytes(url: &str, read_timeout_secs: u64) -> Result<Vec<u8>> {
+    fetch_safe_bytes_with_auth(url, None, None, read_timeout_secs)
+}
+
+pub(crate) fn fetch_safe_bytes_with_auth(
+    url: &str,
+    accept: Option<&str>,
+    bearer_token: Option<&str>,
+    read_timeout_secs: u64,
+) -> Result<Vec<u8>> {
     use std::io::Read;
-    let resp = safe_get(url, None, read_timeout_secs)?;
+    let resp = safe_get_with_auth(url, accept, bearer_token, read_timeout_secs)?;
     let mut bytes = Vec::new();
     resp.into_reader().read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -875,6 +898,17 @@ pub fn download_verified_file(
     expected_sha256: Option<&str>,
     expected_sha512: Option<&str>,
 ) -> Result<String> {
+    download_verified_file_with_auth(url, dest, expected_sha256, expected_sha512, None, None)
+}
+
+pub fn download_verified_file_with_auth(
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    expected_sha512: Option<&str>,
+    accept: Option<&str>,
+    bearer_token: Option<&str>,
+) -> Result<String> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -887,7 +921,7 @@ pub fn download_verified_file(
     );
     let part_path = dest.with_file_name(part_name);
 
-    let resp = safe_get(url, None, 120)?;
+    let resp = safe_get_with_auth(url, accept, bearer_token, 120)?;
     let mut reader = resp.into_reader();
     let mut file = std::fs::File::create(&part_path)?;
     if let Err(err) = std::io::copy(&mut reader, &mut file).and_then(|_| file.flush()) {
