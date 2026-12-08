@@ -50,6 +50,7 @@ fn main() {
         }
     }));
     let initial_scheme = theme_bridge::scheme_from_settings(&service.settings.theme);
+    launcher_core::self_update::cleanup_old_update_files();
 
     gpui_kit::application()
         .with_assets(Assets::new())

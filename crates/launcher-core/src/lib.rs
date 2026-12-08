@@ -16,6 +16,7 @@ pub mod process;
 pub mod profile;
 pub mod screenshots;
 pub mod security;
+pub mod self_update;
 pub mod servers;
 pub mod service;
 pub mod settings;

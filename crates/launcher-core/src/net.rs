@@ -34,7 +34,7 @@ fn safe_http_agent(read_timeout_secs: u64) -> ureq::Agent {
         .build()
 }
 
-fn safe_get(url: &str, accept: Option<&str>, read_timeout_secs: u64) -> Result<ureq::Response> {
+pub(crate) fn safe_get(url: &str, accept: Option<&str>, read_timeout_secs: u64) -> Result<ureq::Response> {
     let agent = safe_http_agent(read_timeout_secs);
     let mut current = verify_safe_url(url)?;
 
@@ -379,7 +379,7 @@ pub fn fetch_engine_releases(repo_url: &str, engine: &EngineId) -> Result<Vec<Ga
 }
 
 /// Validates tar archive member paths before extracting so traversal or absolute paths are refused.
-fn validate_tar_entries(archive_path: &Path) -> Result<()> {
+pub(crate) fn validate_tar_entries(archive_path: &Path) -> Result<()> {
     let output = std::process::Command::new("tar")
         .arg("-tzf")
         .arg(archive_path)

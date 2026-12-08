@@ -124,6 +124,8 @@ enum Commands {
         #[arg(long)]
         clear_cache: bool,
     },
+    /// Download the latest launcher release, replace this executable, and exit
+    UpdateLauncher,
 }
 
 #[derive(Subcommand)]
@@ -576,6 +578,16 @@ fn main() -> Result<()> {
             println!("Instances: {}", format_bytes(report.instances_bytes));
             println!("Servers:   {}", format_bytes(report.servers_bytes));
             println!("Caches:    {}", format_bytes(report.caches_bytes));
+        }
+        Commands::UpdateLauncher => {
+            launcher_core::self_update::cleanup_old_update_files();
+            let info = launcher_core::self_update::check_launcher_update()?;
+            println!("Downloading {} ({})...", info.tag, info.asset_name);
+            let exe = launcher_core::self_update::download_and_install_update(
+                &info,
+                &service.data_root(),
+            )?;
+            println!("Updated executable in place: {}", exe.display());
         }
     }
 

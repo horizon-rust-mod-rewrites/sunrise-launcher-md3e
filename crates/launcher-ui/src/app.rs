@@ -83,6 +83,7 @@ pub struct LauncherApp {
     pub is_uploading_log: bool,
     pub is_preparing: bool,
     pub is_installing_mod: bool,
+    pub is_updating_launcher: bool,
     pub theme_animating: bool,
     pub game_monitor_active: bool,
     pub cached_installed_mods: Vec<ModEntry>,
@@ -138,6 +139,7 @@ impl LauncherApp {
             is_uploading_log: false,
             is_preparing: false,
             is_installing_mod: false,
+            is_updating_launcher: false,
             theme_animating: false,
             game_monitor_active: false,
             cached_installed_mods,
@@ -638,6 +640,74 @@ impl LauncherApp {
                         let _ = this.update(cx, |app, cx| {
                             app.is_preparing = false;
                             app.set_status("Prepare worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Checks GitHub Releases for a newer launcher build, verifies SHA-256, replaces the
+    /// running executable in place, and restarts into the updated binary.
+    pub fn start_background_self_update(&mut self, cx: &mut Context<Self>) {
+        if self.is_updating_launcher {
+            self.set_status("Launcher update is already in progress...", cx);
+            return;
+        }
+        self.is_updating_launcher = true;
+        self.set_status("Checking GitHub Releases for launcher update...", cx);
+
+        let data_root = self.service.data_root();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(String, std::path::PathBuf), String>>();
+        std::thread::spawn(move || {
+            let outcome = (|| -> anyhow::Result<(String, std::path::PathBuf)> {
+                let info = launcher_core::self_update::check_launcher_update()?;
+                let exe = launcher_core::self_update::download_and_install_update(&info, &data_root)?;
+                Ok((info.tag, exe))
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_updating_launcher = false;
+                            match result {
+                                Ok((tag, exe)) => {
+                                    app.set_status(
+                                        format!("Updated launcher to {tag}! Restarting..."),
+                                        cx,
+                                    );
+                                    if let Err(err) =
+                                        launcher_core::self_update::restart_into_updated_exe(&exe)
+                                    {
+                                        app.set_status(
+                                            format!("Updated to {tag}, please restart manually: {err}"),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    app.set_status(format!("Launcher update failed: {err}"), cx);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_updating_launcher = false;
+                            app.set_status("Launcher update worker exited unexpectedly.", cx);
                         });
                         break;
                     }

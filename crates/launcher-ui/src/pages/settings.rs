@@ -367,4 +367,38 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                     ),
             ),
         )
+        .child(
+            MaterialCard::new("launcher-self-update-card", CardVariant::Outlined).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(0.75))
+                    .p(rem(1.0))
+                    .child(section_title("launcher-update-title", "Launcher Updates"))
+                    .child(supporting_info(
+                        "launcher-update-desc",
+                        "Downloads the latest release from GitHub, verifies its SHA-256 checksum, replaces this executable in place, and restarts automatically.",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(rem(0.5))
+                            .child(
+                                MaterialButton::new("launcher-self-update-btn")
+                                    .variant(ButtonVariant::Filled)
+                                    .disabled(app.is_updating_launcher)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_background_self_update(cx);
+                                    }))
+                                    .child(if app.is_updating_launcher {
+                                        "Updating Launcher..."
+                                    } else {
+                                        "Update & Restart Launcher"
+                                    }),
+                            ),
+                    ),
+            ),
+        )
 }
