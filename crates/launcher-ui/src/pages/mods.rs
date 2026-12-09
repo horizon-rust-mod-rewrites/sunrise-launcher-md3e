@@ -379,16 +379,21 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                         left_out,
                         ..
                     } => {
-                        let extra = if left_out.is_empty() {
-                            String::new()
+                        let (status_kind, extra) = if left_out.is_empty() {
+                            (StatusKind::Success, String::new())
                         } else {
-                            let names: Vec<String> =
-                                left_out.iter().map(|m| m.id.clone()).collect();
-                            format!(" • Skipped ({}): {}", left_out.len(), names.join(", "))
+                            let details: Vec<String> = left_out
+                                .iter()
+                                .map(|m| format!("{} ({})", m.id, m.reason))
+                                .collect();
+                            (
+                                StatusKind::Warning,
+                                format!(" • Skipped ({}): {}", left_out.len(), details.join("; ")),
+                            )
                         };
                         (
                             format!("Ready ({})", built_mod_ids.len()),
-                            StatusKind::Success,
+                            status_kind,
                             format!(
                                 "Compiled {build_key} for {base_version} with: {}.{extra}",
                                 built_mod_ids.join(", ")

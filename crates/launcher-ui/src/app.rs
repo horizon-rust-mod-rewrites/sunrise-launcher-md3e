@@ -534,6 +534,21 @@ impl LauncherApp {
                             app.refresh_storage_cache();
                             match result {
                                 Ok(outcome) => {
+                                    let skipped_detail = if outcome.left_out.is_empty() {
+                                        String::new()
+                                    } else {
+                                        let summary: Vec<String> = outcome
+                                            .left_out
+                                            .iter()
+                                            .map(|m| format!("{} ({})", m.id, m.reason))
+                                            .collect();
+                                        format!(
+                                            " — skipped {} incompatible: {}",
+                                            outcome.left_out.len(),
+                                            summary.join("; ")
+                                        )
+                                    };
+                                    let verb = if outcome.reused { "Reused" } else { "Built" };
                                     if launch_after {
                                         match app.service.launch_instance_with_options(
                                             &instance_id,
@@ -544,9 +559,9 @@ impl LauncherApp {
                                                 app.start_game_monitor(cx);
                                                 app.set_status(
                                                     format!(
-                                                        "Built {} native mod(s) ({}) & launched!",
+                                                        "{verb} {} native mod(s) ({}) & launched{skipped_detail}",
                                                         outcome.built_mods.len(),
-                                                        outcome.build_key
+                                                        outcome.build_key,
                                                     ),
                                                     cx,
                                                 );
@@ -556,15 +571,9 @@ impl LauncherApp {
                                             }
                                         }
                                     } else {
-                                        let verb = if outcome.reused { "Reused" } else { "Built" };
-                                        let skipped = if outcome.left_out.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(", {} skipped", outcome.left_out.len())
-                                        };
                                         app.set_status(
                                             format!(
-                                                "{verb} native build {} ({} mod(s){skipped})",
+                                                "{verb} native build {} ({} mod(s)){skipped_detail}",
                                                 outcome.build_key,
                                                 outcome.built_mods.len(),
                                             ),
