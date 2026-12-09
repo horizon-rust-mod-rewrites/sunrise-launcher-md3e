@@ -217,6 +217,15 @@ struct PlanPackage {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct NativeLockPlan {
+    contract: u32,
+    work: PathBuf,
+    toolchain: PlanToolchain,
+    mods: PathBuf,
+    update: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct NativeBuildPlan {
     contract: u32,
     work: PathBuf,
@@ -507,6 +516,15 @@ pub fn run_native_check(
         bail!("{}", format_exit_error(status.code()));
     }
 
+    if !val.is_object() {
+        bail!("Native build tool returned a non-object native-check reply");
+    }
+    if val.get("route").is_none() {
+        bail!(
+            "SDK native build tool {} is too old for this launcher (missing 'route' field in native-check reply)",
+            program.display()
+        );
+    }
     let reply: CheckedReply = serde_json::from_value(val)
         .context("Failed to decode native-check reply structure")?;
     if reply.contract != Some(CONTRACT) {
@@ -515,7 +533,146 @@ pub fn run_native_check(
             reply.contract
         );
     }
+    validate_checked_reply(&reply)?;
     Ok(reply)
+}
+
+fn validate_checked_reply(reply: &CheckedReply) -> Result<()> {
+    let mut seen_ids = std::collections::HashSet::with_capacity(reply.mods.len());
+    let mut any_needs = false;
+    let mut any_usable = false;
+    for row in &reply.mods {
+        if row.id.trim().is_empty() || !seen_ids.insert(row.id.as_str()) {
+            bail!("native-check reply contained missing or duplicate mod id '{}'", row.id);
+        }
+        let populated = usize::from(row.refusal.is_some())
+            + usize::from(row.verdict.is_some())
+            + usize::from(row.needs.is_some());
+        if populated != 1 {
+            bail!(
+                "native-check reply for mod '{}' must set exactly one of refusal, verdict, or needs (got {populated})",
+                row.id
+            );
+        }
+        if row.needs.is_some() {
+            any_needs = true;
+        }
+        if row.verdict.as_ref().is_some_and(CheckVerdict::is_usable) {
+            any_usable = true;
+        }
+    }
+    if !any_needs && reply.route.is_some() != any_usable {
+        bail!(
+            "native-check reply is inconsistent: route={:?} but usable_mods={any_usable}",
+            reply.route
+        );
+    }
+    Ok(())
+}
+
+/// Generates a `Cargo.lock` inside a staged mod directory (`mod_dir`) when the mod package or
+/// source directory does not carry one yet, matching the original launcher's `native-lock` step.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_lock(
+    program: &Path,
+    toolchain: &ManagedToolchain,
+    work_root: &Path,
+    cargo_home: &Path,
+    tmp_dir: &Path,
+    mod_dir: &Path,
+    update: bool,
+    cancel: &NativeBuildCancellation,
+    console: &Arc<Mutex<LogBuffer>>,
+) -> Result<()> {
+    cancel.check()?;
+    let plan = NativeLockPlan {
+        contract: CONTRACT,
+        work: strip_verbatim_prefix(work_root),
+        toolchain: PlanToolchain {
+            dir: strip_verbatim_prefix(&toolchain.dir),
+            target: toolchain.target.to_string(),
+            cargo_home: strip_verbatim_prefix(cargo_home),
+            cargo_config: toolchain.cargo_config(),
+            c_bin: toolchain.c_bin().map(|p| strip_verbatim_prefix(&p)),
+        },
+        mods: strip_verbatim_prefix(mod_dir),
+        update,
+    };
+    let plan_json = serde_json::to_string(&plan)?;
+
+    let _ = std::fs::create_dir_all(work_root);
+    let mut cmd = toolchain.configure_command(program, cargo_home, tmp_dir);
+    cmd.arg("native-lock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to launch native build tool {}", program.display()))?;
+    let _pid_guard = cancel.track_pid(child.id())?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        writeln!(stdin, "{plan_json}")?;
+    }
+
+    let stdout_rx = spawn_line_reader(child.stdout.take().expect("stdout piped"));
+    let stderr_rx = spawn_tail_reader(child.stderr.take().expect("stderr piped"));
+    let mut deadline = None;
+    let mut first_line = None;
+    let mut extra_lines = false;
+
+    while let Some(line) = read_next_line_cancellable(&mut child, &stdout_rx, &mut deadline, cancel)? {
+        if !line.trim().is_empty() {
+            if first_line.is_some() {
+                extra_lines = true;
+            } else {
+                first_line = Some(line);
+            }
+        }
+    }
+
+    let status = child.wait()?;
+    drop(_pid_guard);
+    let stderr_tail = stderr_rx.recv_timeout(EXIT_DRAIN_GRACE).unwrap_or_default();
+    cancel.check()?;
+
+    if extra_lines {
+        log_stderr_tail(console, &stderr_tail);
+        bail!("Native build tool returned multiple lines for native-lock");
+    }
+
+    let Some(line) = first_line else {
+        log_stderr_tail(console, &stderr_tail);
+        if status.code() == Some(2) || status.code() == Some(3) {
+            bail!("{}", format_exit_error(status.code()));
+        }
+        bail!(
+            "SDK native build tool {} is too old for contract {CONTRACT} (no native-lock reply)",
+            program.display()
+        );
+    };
+
+    let val: serde_json::Value = serde_json::from_str(&line)
+        .context("Failed to parse JSON reply from native-lock")?;
+    if !val.is_object() {
+        log_stderr_tail(console, &stderr_tail);
+        bail!("Native build tool returned a non-object native-lock reply");
+    }
+    if status.code() == Some(1) || val.get("error").is_some() {
+        log_stderr_tail(console, &stderr_tail);
+        let msg = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or(&line);
+        bail!("native-lock failed: {msg}");
+    }
+    if !status.success() {
+        log_stderr_tail(console, &stderr_tail);
+        bail!("{}", format_exit_error(status.code()));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -565,6 +722,13 @@ pub fn run_native_build(
     })?;
 
     let _ = std::fs::create_dir_all(work_dir);
+    let stale_log = work_dir.join("build.log");
+    if let Ok(meta) = std::fs::symlink_metadata(&stale_log)
+        && meta.is_file()
+        && !meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(&stale_log);
+    }
     let mut cmd = toolchain.configure_command(program, cargo_home, tmp_dir);
     cmd.arg("native-build")
         .stdin(Stdio::piped())
@@ -721,6 +885,13 @@ pub fn run_native_build(
 
     match (terminal, status.code()) {
         (Some(Ok(built)), Some(0)) => Ok(built),
+        (_, Some(3)) => {
+            log_stderr_tail(console, &stderr_tail);
+            Err(NativeToolError {
+                message: format_exit_error(Some(3)),
+                blame: None,
+            })
+        }
         (Some(Err(err)), Some(1)) => {
             log_stderr_tail(console, &stderr_tail);
             Err(err)
@@ -908,6 +1079,173 @@ exit 2
         assert_eq!(built.route, CheckRoute::PrebuiltApi);
         assert_eq!(built.mods, vec!["demo"]);
         assert_eq!(*saw_mod.lock().unwrap(), vec![("demo".to_string(), 1, 1)]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn serializes_native_lock_plan_and_validates_checked_reply_invariants() {
+        let lock_plan = NativeLockPlan {
+            contract: CONTRACT,
+            work: PathBuf::from("/tmp/work"),
+            toolchain: PlanToolchain {
+                dir: PathBuf::from("/tmp/rust"),
+                target: "x86_64-unknown-linux-gnu".into(),
+                cargo_home: PathBuf::from("/tmp/cargo"),
+                cargo_config: vec![],
+                c_bin: None,
+            },
+            mods: PathBuf::from("/tmp/mods/demo"),
+            update: false,
+        };
+        let val = serde_json::to_value(&lock_plan).unwrap();
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.len(), 5);
+        assert_eq!(obj["contract"], CONTRACT);
+        assert_eq!(obj["update"], false);
+
+        // Route present but no usable mod -> invalid
+        let bad_route: CheckedReply = serde_json::from_str(
+            r#"{"contract":2,"route":"prebuilt-api","mods":[{"id":"a","refusal":"E_BAD"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_checked_reply(&bad_route).is_err());
+
+        // Usable mod but route null -> invalid
+        let missing_route_for_usable: CheckedReply = serde_json::from_str(
+            r#"{"contract":2,"route":null,"mods":[{"id":"a","verdict":{"kind":"made-for"}}]}"#,
+        )
+        .unwrap();
+        assert!(validate_checked_reply(&missing_route_for_usable).is_err());
+
+        // Mod with both verdict and refusal -> invalid
+        let dual_field: CheckedReply = serde_json::from_str(
+            r#"{"contract":2,"route":"prebuilt-api","mods":[{"id":"a","refusal":"E_BAD","verdict":{"kind":"made-for"}}]}"#,
+        )
+        .unwrap();
+        assert!(validate_checked_reply(&dual_field).is_err());
+
+        // Mod with no fields -> invalid
+        let empty_row: CheckedReply = serde_json::from_str(
+            r#"{"contract":2,"route":null,"mods":[{"id":"a"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_checked_reply(&empty_row).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_tool_exercises_native_lock_missing_route_rejection_and_stale_log_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("sunrise-lock-tool-{}", uuid::Uuid::new_v4()));
+        let work_dir = tmp.join("work");
+        let mod_dir = tmp.join("mods/demo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(work_dir.join("build.log"), "STALE_LOG_LINE_SHOULD_BE_REMOVED
+").unwrap();
+
+        let script = tmp.join("cargo-sunrise-mod");
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+cmd="$1"
+read -r plan
+if [ "$cmd" = "native-check" ]; then
+  printf '{{"contract":2,"mods":[{{"id":"demo","verdict":{{"kind":"made-for"}}}}]}}
+'
+  exit 0
+fi
+if [ "$cmd" = "native-lock" ]; then
+  printf '# generated lock
+' > "{lock_path}"
+  printf '{{"contract":2,"ok":true}}
+'
+  exit 0
+fi
+if [ "$cmd" = "native-build" ]; then
+  printf '{{"event":"built","route":"prebuilt-api","binary":"/tmp/sunrise-client","libraries":["/tmp/libmod.so"],"mods":["demo"],"records":[],"internals":{{}},"mixins":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+'
+  exit 0
+fi
+exit 2
+"#,
+            lock_path = mod_dir.join("Cargo.lock").display()
+        );
+        std::fs::write(&script, script_body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let console = Arc::new(Mutex::new(LogBuffer::new()));
+        let cancel = NativeBuildCancellation::new();
+        let tc = ManagedToolchain {
+            dir: tmp.join("rust"),
+            rust_version: "1.99.1".into(),
+            target: "x86_64-unknown-linux-gnu",
+            c_toolchain: None,
+        };
+
+        // native-check missing "route" field must be rejected as too old
+        let check_err = run_native_check(
+            &script,
+            &tmp.join("mods"),
+            &"a".repeat(40),
+            None,
+            None,
+            &cancel,
+            &console,
+        )
+        .unwrap_err();
+        assert!(check_err.to_string().contains("missing 'route'"), "got: {check_err}");
+
+        // native-lock must run and generate Cargo.lock
+        assert!(!mod_dir.join("Cargo.lock").exists());
+        run_native_lock(
+            &script,
+            &tc,
+            &tmp.join("native"),
+            &tmp.join("cargo"),
+            &tmp.join("tmp"),
+            &mod_dir,
+            false,
+            &cancel,
+            &console,
+        )
+        .unwrap();
+        assert!(mod_dir.join("Cargo.lock").is_file());
+
+        // native-build must remove stale build.log before executing
+        let pkg = SdkPackagePaths {
+            runtime: tmp.join("rt"),
+            api: tmp.join("api"),
+            engine: tmp.join("eng"),
+        };
+        let _ = run_native_build(
+            &script,
+            &tc,
+            &work_dir,
+            &tmp.join("cargo"),
+            &tmp.join("tmp"),
+            &pkg,
+            &tmp.join("mods"),
+            NativeTarget::Client,
+            false,
+            &cancel,
+            &|_, _, _| {},
+            &console,
+        )
+        .unwrap();
+        assert!(!work_dir.join("build.log").exists());
+        let logged: String = console
+            .lock()
+            .unwrap()
+            .lines
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect::<Vec<_>>()
+            .join("
+");
+        assert!(!logged.contains("STALE_LOG_LINE_SHOULD_BE_REMOVED"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
