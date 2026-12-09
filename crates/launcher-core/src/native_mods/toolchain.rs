@@ -160,7 +160,7 @@ impl ManagedToolchain {
         let Some(c_bin) = self.c_bin() else {
             return Vec::new();
         };
-        let dlltool = c_bin.join(exe_suffix("llvm-dlltool"));
+        let dlltool = super::tool::strip_verbatim_prefix(&c_bin.join(exe_suffix("llvm-dlltool")));
         let flags = toml::Value::Array(vec![
             toml::Value::String("-C".into()),
             toml::Value::String("target-feature=+crt-static".into()),
@@ -289,6 +289,7 @@ pub const SCRUBBED_ENV_KEYS: &[&str] = &[
     "RUSTDOCFLAGS",
     "CARGO_ENCODED_RUSTDOCFLAGS",
     "CARGO_INCREMENTAL",
+    "CARGO_TARGET_DIR",
 ];
 
 pub fn is_scrubbed_env_var(name: &str) -> bool {
@@ -827,8 +828,10 @@ hash = "d1290c05994a59c029e562cb75be1bddc6fb11a4c501e1b7b0f61d119c6cbb12"
             assert_eq!(envs.get(*removed), Some(&None), "expected {removed} removed");
         }
         assert!(!is_scrubbed_env_var("CARGO_BUILD_JOBS"));
+        assert!(is_scrubbed_env_var("CARGO_TARGET_DIR"));
         assert!(is_scrubbed_env_var("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"));
         assert!(is_scrubbed_env_var("RUSTFLAGS"));
+        assert_eq!(envs.get("CARGO_TARGET_DIR"), Some(&None));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

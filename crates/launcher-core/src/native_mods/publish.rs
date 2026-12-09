@@ -4,15 +4,15 @@ use super::NativeTarget;
 use super::package::{LeftOutMod, NativeModBundle, stage_bundle_to, validate_safe_relative_path};
 use super::sdk::SdkPackagePaths;
 use super::toolchain::ManagedToolchain;
-use super::tool::{BuiltArtifact, LibraryRecord, strip_verbatim_prefix};
+use super::tool::{BuiltArtifact, CheckRoute, LibraryKind, LibraryRecord, strip_verbatim_prefix};
 use crate::engine::EngineId;
 use crate::mods::ModKind;
 use crate::net::ensure_executable_permissions;
-use crate::security::sha256_file;
+use crate::security::{sha256_bytes, sha256_file};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 pub const NATIVE_RECORD_FILE: &str = "native-mods.json";
@@ -173,30 +173,120 @@ fn resolve_library_source(allowed_roots: &[PathBuf], raw_path: &Path) -> Result<
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LibraryIdentity<'a> {
+    build: &'a str,
+    id: &'a str,
+    version: &'a str,
+    rust: &'a str,
+    source: &'a str,
+    dependencies: &'a str,
+    panic: &'a str,
+}
+
+impl<'a> LibraryIdentity<'a> {
+    fn parse(identity: &'a str) -> Option<Self> {
+        let mut fields = identity.split(' ');
+        let mut next = || fields.next().filter(|field| !field.is_empty());
+        let parsed = Self {
+            build: next()?,
+            id: next()?,
+            version: next()?,
+            rust: next()?,
+            source: next()?,
+            dependencies: next()?,
+            panic: next()?,
+        };
+        fields.next().is_none().then_some(parsed)
+    }
+
+    fn dependencies(&self) -> Option<Vec<(&'a str, &'a str)>> {
+        if self.dependencies == "none" {
+            return Some(Vec::new());
+        }
+        self.dependencies
+            .split(',')
+            .map(|dep| {
+                dep.split_once('=').filter(|(id, digest)| {
+                    !id.is_empty()
+                        && digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            })
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn verify_built_outputs(
     built: &BuiltArtifact,
+    expected_route: CheckRoute,
+    expected_mods: &[NativeModBundle],
+    commit: &str,
+    rust_version: &str,
+    engine: &EngineId,
     package: &SdkPackagePaths,
     work_dir: &Path,
     cargo_home: &Path,
     toolchain: &ManagedToolchain,
 ) -> Result<VerifiedBuildOutputs> {
+    if built.route != expected_route {
+        bail!(
+            "Built route '{}' does not match expected route '{}'",
+            built.route.as_str(),
+            expected_route.as_str()
+        );
+    }
+
     let binary = strip_verbatim_prefix(&built.binary);
     let work_plain = strip_verbatim_prefix(work_dir);
     let prebuilt_pkg = work_plain.join("prebuilt-package");
     let runtime_plain = strip_verbatim_prefix(&package.runtime);
 
-    let bin_root = if binary.starts_with(&runtime_plain) {
-        &runtime_plain
-    } else if binary.starts_with(&prebuilt_pkg) {
-        &work_plain
-    } else {
-        bail!(
-            "Built binary {} is outside runtime slice and prebuilt-package",
-            binary.display()
-        );
-    };
-    ensure_regular_under_no_symlinks(bin_root, &binary)?;
+    // Both client and server SDK runtime slices ship the client binary filename under `bin/`;
+    // `publish_native_build` copies and renames it to the target executable name.
+    let slice_exe_name = engine_exe_name(engine, NativeTarget::Client);
+    let runtime_binary = binary == runtime_plain.join("bin").join(&slice_exe_name)
+        && ensure_regular_under_no_symlinks(&runtime_plain, &binary).is_ok();
+    let joined_binary = binary == prebuilt_pkg.join("bin").join(&slice_exe_name)
+        && ensure_regular_under_no_symlinks(&work_plain, &binary).is_ok();
+    match built.route {
+        CheckRoute::PrebuiltApi if !runtime_binary => {
+            bail!(
+                "Built binary {} must be {}/bin/{slice_exe_name} on prebuilt-api route",
+                binary.display(),
+                runtime_plain.display()
+            );
+        }
+        CheckRoute::Prebuilt if !runtime_binary && !joined_binary => {
+            bail!(
+                "Built binary {} must live under runtime/bin or prebuilt-package/bin",
+                binary.display()
+            );
+        }
+        _ => {}
+    }
     let binary_sha256 = sha256_file(&binary)?;
+
+    let wanted_mods: BTreeMap<&str, &str> = expected_mods
+        .iter()
+        .map(|m| (m.manifest.id.as_str(), m.manifest.version.as_str()))
+        .collect();
+    let used_mods: BTreeSet<&str> = built.mods.iter().map(String::as_str).collect();
+    if used_mods.len() != built.mods.len()
+        || !used_mods.iter().copied().eq(wanted_mods.keys().copied())
+    {
+        bail!(
+            "Built mod list {:?} does not match expected active mods {:?}",
+            built.mods,
+            wanted_mods.keys().collect::<Vec<_>>()
+        );
+    }
+    if built.libraries.is_empty() {
+        bail!("Native build tool produced no dynamic libraries");
+    }
 
     let mut allowed_roots = vec![
         runtime_plain.clone(),
@@ -208,10 +298,13 @@ pub fn verify_built_outputs(
         allowed_roots.push(strip_verbatim_prefix(&c_bin));
     }
 
-    let mut libraries = Vec::with_capacity(built.libraries.len());
-    let mut seen_lib_names = HashSet::new();
+    let joined_deps = prebuilt_pkg.join("deps");
+    let stamped_names: BTreeSet<&str> = built.records.iter().map(|r| r.file.as_str()).collect();
+
+    let mut by_lower_name: BTreeMap<String, VerifiedLibrary> = BTreeMap::new();
     for raw_lib in &built.libraries {
-        let fname = raw_lib
+        let plain = strip_verbatim_prefix(raw_lib);
+        let fname = plain
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow::anyhow!("Invalid library filename: {}", raw_lib.display()))?;
@@ -219,16 +312,146 @@ pub fn verify_built_outputs(
         if clean_name.contains('/') || !is_dynamic_library_name(&clean_name) {
             bail!("Invalid dynamic library name from tool: '{clean_name}'");
         }
-        let source = resolve_library_source(&allowed_roots, raw_lib)?;
+        let stamped = stamped_names.contains(clean_name.as_str());
+        let source = if stamped {
+            ensure_regular_under_no_symlinks(&work_plain, &plain)?;
+            plain.clone()
+        } else if runtime_binary
+            && let Ok(rel) = plain.strip_prefix(&joined_deps)
+            && matches!(rel.components().collect::<Vec<_>>().as_slice(), [Component::Normal(_)])
+        {
+            // Verify prebuilt-package/deps/<lib> matches runtime/deps/<lib> byte-for-byte
+            // and install from the verified runtime slice.
+            let slice_copy = runtime_plain.join("deps").join(&clean_name);
+            ensure_regular_under_no_symlinks(&runtime_plain, &slice_copy)?;
+            ensure_regular_under_no_symlinks(&work_plain, &plain)?;
+            if sha256_file(&plain)? != sha256_file(&slice_copy)? {
+                bail!(
+                    "Joined runtime library '{}' differs from SDK runtime slice",
+                    clean_name
+                );
+            }
+            slice_copy
+        } else {
+            resolve_library_source(&allowed_roots, raw_lib)?
+        };
         let sha256 = sha256_file(&source)?;
-        if seen_lib_names.insert(clean_name.clone()) {
-            libraries.push(VerifiedLibrary {
-                file_name: clean_name,
-                source,
-                sha256,
-            });
+        let key = clean_name.to_ascii_lowercase();
+        if by_lower_name
+            .insert(
+                key,
+                VerifiedLibrary {
+                    file_name: clean_name.clone(),
+                    source,
+                    sha256,
+                },
+            )
+            .is_some()
+        {
+            bail!("Duplicate dynamic library '{clean_name}' in native build output");
         }
     }
+
+    // Verify stamped LibraryRecords against copied library digests, active mods, and identities.
+    let expected_patch_id = if engine.as_str() == "horizon" {
+        "horizon_patch"
+    } else {
+        "sunrise_patch"
+    };
+    let mut seen_record_files: BTreeSet<&str> = BTreeSet::new();
+    let mut recorded_mods: BTreeSet<&str> = BTreeSet::new();
+    let mut saw_patch = false;
+    let mut mod_identities: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut linked_deps: Vec<Vec<(&str, &str)>> = Vec::new();
+
+    for row in &built.records {
+        let Some(lib) = by_lower_name
+            .get(&row.file.to_ascii_lowercase())
+            .filter(|l| l.file_name == row.file)
+        else {
+            bail!(
+                "Library record '{}' does not match any verified output library",
+                row.file
+            );
+        };
+        if !seen_record_files.insert(row.file.as_str()) {
+            bail!("Duplicate library record for '{}'", row.file);
+        }
+        if lib.sha256 != row.sha256 {
+            bail!(
+                "SHA-256 mismatch for stamped library '{}': record says {}, file has {}",
+                row.file,
+                row.sha256,
+                lib.sha256
+            );
+        }
+        let id = row.mod_id.as_str();
+        let expected_version = match row.kind {
+            LibraryKind::Mod => {
+                if !recorded_mods.insert(id) {
+                    bail!("Duplicate mod library record for '{id}'");
+                }
+                *wanted_mods
+                    .get(id)
+                    .ok_or_else(|| anyhow::anyhow!("Unexpected mod library record for '{id}'"))?
+            }
+            LibraryKind::Patch => {
+                if built.route != CheckRoute::Prebuilt
+                    || saw_patch
+                    || (id != expected_patch_id && id != "sunrise_patch")
+                {
+                    bail!(
+                        "Unexpected patch library record '{id}' on route '{}'",
+                        built.route.as_str()
+                    );
+                }
+                saw_patch = true;
+                "0"
+            }
+        };
+
+        let identity_ok = match LibraryIdentity::parse(&row.identity) {
+            Some(parsed) => {
+                let deps = parsed.dependencies().ok_or_else(|| {
+                    anyhow::anyhow!("Malformed dependency list in identity for '{id}'")
+                })?;
+                linked_deps.push(deps);
+                parsed.build == commit
+                    && parsed.id == id
+                    && parsed.version == expected_version
+                    && parsed.rust == rust_version
+                    && parsed.panic == "unwind"
+            }
+            None => row.identity == format!("{commit} {id} {expected_version} {rust_version} unwind"),
+        };
+        if !identity_ok {
+            bail!(
+                "Stamped library identity mismatch for '{id}' (got '{}')",
+                row.identity
+            );
+        }
+        if matches!(row.kind, LibraryKind::Mod) {
+            mod_identities.insert(id, row.identity.as_str());
+        }
+    }
+
+    if recorded_mods != used_mods {
+        bail!(
+            "Library records {:?} do not cover all built mods {:?}",
+            recorded_mods,
+            used_mods
+        );
+    }
+    for (dep_id, dep_digest) in linked_deps.into_iter().flatten() {
+        let Some(target_identity) = mod_identities.get(dep_id) else {
+            bail!("Library links native mod '{dep_id}', which is not part of this build");
+        };
+        if sha256_bytes(target_identity.as_bytes()) != dep_digest {
+            bail!("Linked dependency digest mismatch for native mod '{dep_id}'");
+        }
+    }
+
+    let libraries: Vec<VerifiedLibrary> = by_lower_name.into_values().collect();
 
     let mut packages = Vec::with_capacity(built.packages.len());
     let mut seen_pkg_rel = HashSet::new();
@@ -292,10 +515,14 @@ fn should_skip_base_entry(name: &str) -> bool {
             | "sunrise-client.exe"
             | "sunrise-server"
             | "sunrise-server.exe"
+            | "sunrise-engine"
+            | "sunrise-engine.exe"
             | "horizon-client"
             | "horizon-client.exe"
             | "horizon-server"
             | "horizon-server.exe"
+            | "horizon-engine"
+            | "horizon-engine.exe"
             | "Sunrise.app"
             | "native-mods.json"
             | "native-data"
@@ -471,8 +698,38 @@ mod tests {
     use super::super::package::{ModSide, NativeModManifest, NativeSection};
     use super::super::tool::{CheckRoute, LibraryKind, PackageFileEntry};
 
+    fn sample_bundle(id: &str, version: &str, commit: &str, tmp: &Path) -> NativeModBundle {
+        let mut files = BTreeMap::new();
+        files.insert("sunrise-mod.toml".into(), format!("id='{id}'\n").into_bytes());
+        NativeModBundle {
+            manifest: NativeModManifest {
+                id: id.into(),
+                name: format!("Mod {id}"),
+                version: version.into(),
+                description: String::new(),
+                authors: vec![],
+                side: ModSide::Both,
+                dependencies: vec![],
+                native: NativeSection {
+                    game: "26.3".into(),
+                    engine_commit: commit.into(),
+                    mixins: None,
+                    has_mixins: false,
+                    has_modules: false,
+                    has_loops: false,
+                    has_state: false,
+                },
+                manifest_filename: "sunrise-mod.toml".into(),
+            },
+            source_path: tmp.join(format!("{id}.smod")),
+            enabled: true,
+            files,
+            content_digest: "deadbeef".into(),
+        }
+    }
+
     #[test]
-    fn verifies_valid_outputs_and_rejects_symlinks_and_disallowed_roots() {
+    fn verifies_valid_outputs_and_rejects_symlinks_records_routes_and_disallowed_roots() {
         let tmp = std::env::temp_dir().join(format!("sunrise-pub-ver-{}", uuid::Uuid::new_v4()));
         let pkg_rt = tmp.join("sdk/runtime");
         let work = tmp.join("work");
@@ -480,14 +737,32 @@ mod tests {
         let tc_dir = tmp.join("rust");
         let tc_lib = tc_dir.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
         let evil_outside = tmp.join("outside");
-        for d in [&pkg_rt, &work, &cargo_home, &tc_lib, &evil_outside] {
+        for d in [
+            &pkg_rt.join("bin"),
+            &pkg_rt.join("deps"),
+            &work.join("prebuilt-package/deps"),
+            &cargo_home,
+            &tc_lib,
+            &evil_outside,
+        ] {
             std::fs::create_dir_all(d).unwrap();
         }
 
-        let bin_path = pkg_rt.join("sunrise-client");
+        let engine = EngineId::new("sunrise");
+        let commit = "814d486a73389a36d02a4e5b1e04e43edd13a439";
+        let rust_ver = "1.99.1";
+        let exe_name = engine_exe_name(&engine, NativeTarget::Client);
+        let bin_path = pkg_rt.join("bin").join(&exe_name);
         std::fs::write(&bin_path, b"client-bin").unwrap();
         let lib_path = work.join("libmod_a.so");
         std::fs::write(&lib_path, b"so-bytes").unwrap();
+        let lib_sha = sha256_file(&lib_path).unwrap();
+
+        let rt_dep = pkg_rt.join("deps/libengine_rt.so");
+        let joined_dep = work.join("prebuilt-package/deps/libengine_rt.so");
+        std::fs::write(&rt_dep, b"rt-dep-bytes").unwrap();
+        std::fs::write(&joined_dep, b"rt-dep-bytes").unwrap();
+
         let pkg_file_src = work.join("assets_src/en_us.json");
         std::fs::create_dir_all(pkg_file_src.parent().unwrap()).unwrap();
         std::fs::write(&pkg_file_src, b"{}").unwrap();
@@ -499,49 +774,207 @@ mod tests {
         };
         let tc = ManagedToolchain {
             dir: tc_dir,
-            rust_version: "1.99.1".into(),
+            rust_version: rust_ver.into(),
             target: "x86_64-unknown-linux-gnu",
             c_toolchain: None,
         };
+        let mods = vec![sample_bundle("mod_a", "1.2.3", commit, &tmp)];
+        let identity = format!("{commit} mod_a 1.2.3 {rust_ver} abc123 none unwind");
 
         let artifact = BuiltArtifact {
             route: CheckRoute::PrebuiltApi,
             binary: bin_path,
-            libraries: vec![lib_path],
+            libraries: vec![lib_path, joined_dep.clone()],
             packages: vec![PackageFileEntry {
                 source: pkg_file_src,
                 relative: PathBuf::from("sunrise-native-mods/mod_a/assets/en_us.json"),
             }],
-            records: vec![],
+            records: vec![LibraryRecord {
+                file: "libmod_a.so".into(),
+                sha256: lib_sha,
+                kind: LibraryKind::Mod,
+                mod_id: "mod_a".into(),
+                identity,
+            }],
             mods: vec!["mod_a".into()],
             internals: BTreeMap::new(),
             mixins: "a".repeat(40),
         };
 
-        let verified = verify_built_outputs(&artifact, &pkg, &work, &cargo_home, &tc).unwrap();
-        assert_eq!(verified.libraries.len(), 1);
+        let verified = verify_built_outputs(
+            &artifact,
+            CheckRoute::PrebuiltApi,
+            &mods,
+            commit,
+            rust_ver,
+            &engine,
+            &pkg,
+            &work,
+            &cargo_home,
+            &tc,
+        )
+        .unwrap();
+        assert_eq!(verified.libraries.len(), 2);
         assert_eq!(verified.packages.len(), 1);
+        assert!(verified.libraries.iter().any(|l| l.source == rt_dep));
+
+        // Route mismatch must be rejected
+        assert!(
+            verify_built_outputs(
+                &artifact,
+                CheckRoute::Prebuilt,
+                &mods,
+                commit,
+                rust_ver,
+                &engine,
+                &pkg,
+                &work,
+                &cargo_home,
+                &tc,
+            )
+            .is_err()
+        );
+
+        // Missing records must be rejected
+        let mut no_rec = artifact.clone();
+        no_rec.records.clear();
+        assert!(
+            verify_built_outputs(
+                &no_rec,
+                CheckRoute::PrebuiltApi,
+                &mods,
+                commit,
+                rust_ver,
+                &engine,
+                &pkg,
+                &work,
+                &cargo_home,
+                &tc,
+            )
+            .is_err()
+        );
+
+        // Bad record SHA-256 must be rejected
+        let mut bad_sha = artifact.clone();
+        bad_sha.records[0].sha256 = "0".repeat(64);
+        assert!(
+            verify_built_outputs(
+                &bad_sha,
+                CheckRoute::PrebuiltApi,
+                &mods,
+                commit,
+                rust_ver,
+                &engine,
+                &pkg,
+                &work,
+                &cargo_home,
+                &tc,
+            )
+            .is_err()
+        );
+
+        // Tampered prebuilt-package/deps file must be rejected
+        std::fs::write(&joined_dep, b"tampered-bytes").unwrap();
+        assert!(
+            verify_built_outputs(
+                &artifact,
+                CheckRoute::PrebuiltApi,
+                &mods,
+                commit,
+                rust_ver,
+                &engine,
+                &pkg,
+                &work,
+                &cargo_home,
+                &tc,
+            )
+            .is_err()
+        );
+        std::fs::write(&joined_dep, b"rt-dep-bytes").unwrap();
 
         // Outside library must be rejected
         let bad_lib = evil_outside.join("libevil.so");
         std::fs::write(&bad_lib, b"bad").unwrap();
         let mut bad_art = artifact.clone();
         bad_art.libraries.push(bad_lib.clone());
-        assert!(verify_built_outputs(&bad_art, &pkg, &work, &cargo_home, &tc).is_err());
+        assert!(
+            verify_built_outputs(
+                &bad_art,
+                CheckRoute::PrebuiltApi,
+                &mods,
+                commit,
+                rust_ver,
+                &engine,
+                &pkg,
+                &work,
+                &cargo_home,
+                &tc,
+            )
+            .is_err()
+        );
 
         // Path traversal in package relative path must be rejected
         let mut trav_art = artifact.clone();
         trav_art.packages[0].relative = PathBuf::from("sunrise-native-mods/../../escape.txt");
-        assert!(verify_built_outputs(&trav_art, &pkg, &work, &cargo_home, &tc).is_err());
+        assert!(
+            verify_built_outputs(
+                &trav_art,
+                CheckRoute::PrebuiltApi,
+                &mods,
+                commit,
+                rust_ver,
+                &engine,
+                &pkg,
+                &work,
+                &cargo_home,
+                &tc,
+            )
+            .is_err()
+        );
+
+        // Binary outside bin/ must be rejected
+        let flat_bin = pkg_rt.join(&exe_name);
+        std::fs::write(&flat_bin, b"flat").unwrap();
+        let mut flat_art = artifact.clone();
+        flat_art.binary = flat_bin;
+        assert!(
+            verify_built_outputs(
+                &flat_art,
+                CheckRoute::PrebuiltApi,
+                &mods,
+                commit,
+                rust_ver,
+                &engine,
+                &pkg,
+                &work,
+                &cargo_home,
+                &tc,
+            )
+            .is_err()
+        );
 
         // Symlinked binary must be rejected on Unix
         #[cfg(unix)]
         {
-            let link_bin = pkg_rt.join("sunrise-link");
+            let link_bin = pkg_rt.join("bin/sunrise-link");
             std::os::unix::fs::symlink(&bad_lib, &link_bin).unwrap();
             let mut sym_art = artifact;
             sym_art.binary = link_bin;
-            assert!(verify_built_outputs(&sym_art, &pkg, &work, &cargo_home, &tc).is_err());
+            assert!(
+                verify_built_outputs(
+                    &sym_art,
+                    CheckRoute::PrebuiltApi,
+                    &mods,
+                    commit,
+                    rust_ver,
+                    &engine,
+                    &pkg,
+                    &work,
+                    &cargo_home,
+                    &tc,
+                )
+                .is_err()
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use toolchain::{check_system_linker, current_host_spec, ensure_toolchain_installed};
-use tool::{CheckNeed, CheckRoute, CheckVerdict, CheckedReply, run_native_build, run_native_check};
+use tool::{CheckNeed, CheckRoute, CheckVerdict, CheckedReply, run_native_build, run_native_check, run_native_lock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -548,15 +548,31 @@ fn stage_mods_to_dir(
     mods: &[NativeModBundle],
     build_sdk: &CachedSdk,
     stage_root: &Path,
+    strict_mixins: bool,
+    console: &Arc<Mutex<LogBuffer>>,
 ) -> Result<()> {
     if stage_root.exists() {
         std::fs::remove_dir_all(stage_root)?;
     }
     std::fs::create_dir_all(stage_root)?;
     for bundle in mods {
-        let pin = resolve_mixins_pin_for_mod(data_root, engine, bundle, build_sdk)?;
+        let pin = match resolve_mixins_pin_for_mod(data_root, engine, bundle, build_sdk) {
+            Ok(pin) => Some(pin),
+            Err(err) if !strict_mixins => {
+                push_log(
+                    console,
+                    LogLevel::Warn,
+                    format!(
+                        "Could not infer mixins pin for '{}' before compatibility check: {err}",
+                        bundle.manifest.id
+                    ),
+                );
+                None
+            }
+            Err(err) => return Err(err),
+        };
         let dst = stage_root.join(&bundle.manifest.id);
-        stage_bundle_to(bundle, &dst, Some(&pin))?;
+        stage_bundle_to(bundle, &dst, pin.as_deref())?;
     }
     Ok(())
 }
@@ -564,6 +580,7 @@ fn stage_mods_to_dir(
 fn run_check_with_needs(
     program: &Path,
     staged_mods_dir: &Path,
+    expected_ids: &HashSet<String>,
     sdk: &CachedSdk,
     cancel: &NativeBuildCancellation,
     console: &Arc<Mutex<LogBuffer>>,
@@ -582,6 +599,15 @@ fn run_check_with_needs(
             cancel,
             console,
         )?;
+        if reply.mods.len() != expected_ids.len()
+            || !reply.mods.iter().all(|m| expected_ids.contains(&m.id))
+        {
+            let got: Vec<&str> = reply.mods.iter().map(|m| m.id.as_str()).collect();
+            bail!(
+                "native-check reply mod set {got:?} does not match staged mods ({} expected)",
+                expected_ids.len()
+            );
+        }
         let needs_surface = reply.mods.iter().any(|m| m.needs == Some(CheckNeed::Surface));
         let needs_data = reply
             .mods
@@ -590,10 +616,13 @@ fn run_check_with_needs(
         if !needs_surface && !needs_data {
             return Ok(reply);
         }
-        if needs_surface && surface_path.is_none() {
+        if (needs_surface && surface_path.is_some()) || (needs_data && build_data_path.is_some()) {
+            bail!("Native build tool requested surface or build_data again after it was already supplied");
+        }
+        if needs_surface {
             surface_path = Some(ensure_surface_file(sdk, cancel)?);
         }
-        if needs_data && build_data_path.is_none() {
+        if needs_data {
             build_data_path = Some(ensure_build_data_dir(sdk, cancel)?);
         }
     }
@@ -628,7 +657,15 @@ pub fn check_instance_native_mods(
     std::fs::create_dir_all(&tmp_root)?;
     let stage_dir = tmp_root.join(format!("check-{}", std::process::id()));
     let res = (|| -> Result<NativeCheckReport> {
-        stage_mods_to_dir(data_root, &instance.engine, &enabled, &sdk, &stage_dir)?;
+        stage_mods_to_dir(
+            data_root,
+            &instance.engine,
+            &enabled,
+            &sdk,
+            &stage_dir,
+            false,
+            console,
+        )?;
         let tool_bin = ensure_tool_binary(
             data_root,
             &instance.engine,
@@ -638,7 +675,8 @@ pub fn check_instance_native_mods(
             cancel,
             &|_, _| {},
         )?;
-        let reply = run_check_with_needs(&tool_bin, &stage_dir, &sdk, cancel, console)?;
+        let expected_ids: HashSet<String> = enabled.iter().map(|m| m.manifest.id.clone()).collect();
+        let reply = run_check_with_needs(&tool_bin, &stage_dir, &expected_ids, &sdk, cancel, console)?;
 
         let mut entries = Vec::new();
         for bundle in &enabled {
@@ -683,10 +721,40 @@ pub fn check_instance_native_mods(
     res
 }
 
+const WORK_SLOT_HEX: usize = 10;
+// Windows MAX_PATH (260 including NUL) minus worst-case nested Cargo/SDK artifact tail (~140 chars).
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_MAX_WORK_DIR_LEN: usize = 119;
+
 fn slot_dir_key(commit: &str, host_triple: &str, target: NativeTarget, rust: &str) -> String {
     let mut h = Sha256::new();
     h.update(format!("{commit}\0{host_triple}\0{}\0{rust}", target.as_str()).as_bytes());
-    encode_hex_lower(&h.finalize())[..16].to_string()
+    encode_hex_lower(&h.finalize())[..WORK_SLOT_HEX].to_string()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn work_dir_exceeds_windows_limit(work_dir: &Path) -> bool {
+    work_dir.to_string_lossy().len() > WINDOWS_MAX_WORK_DIR_LEN
+}
+
+fn check_work_dir_path_depth(work_dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if work_dir_exceeds_windows_limit(work_dir) {
+        bail!(
+            "Native build work path '{}' is too deep for Windows MAX_PATH limits. Move the launcher data folder closer to the drive root.",
+            work_dir.display()
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = work_dir;
+    Ok(())
+}
+
+fn dir_is_non_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut it| it.next())
+        .is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -771,7 +839,7 @@ fn build_native_pipeline(
 
     let res = (|| -> Result<(NativeBuildOutcome, PathBuf)> {
         let stage_dir = attempt_dir.join("mods");
-        stage_mods_to_dir(data_root, engine, &mods, &sdk, &stage_dir)?;
+        stage_mods_to_dir(data_root, engine, &mods, &sdk, &stage_dir, false, console)?;
 
         on_step(NativeBuildStep::DownloadingTool { done: 0, total: 0 });
         let tool_bin = ensure_tool_binary(
@@ -785,7 +853,9 @@ fn build_native_pipeline(
         )?;
 
         on_step(NativeBuildStep::CheckingCompatibility { count: mods.len() });
-        let initial_check = run_check_with_needs(&tool_bin, &stage_dir, &sdk, cancel, console)?;
+        let initial_ids: HashSet<String> = mods.iter().map(|m| m.manifest.id.clone()).collect();
+        let initial_check =
+            run_check_with_needs(&tool_bin, &stage_dir, &initial_ids, &sdk, cancel, console)?;
 
         let mut initial_left_out = Vec::new();
         let mut usable_ids = HashSet::new();
@@ -876,12 +946,17 @@ fn build_native_pipeline(
         }
 
         let route = if active_mods.len() == mods.len() {
+            // Re-stage with strict mixins resolution so every active mod has its pin materialized.
+            stage_mods_to_dir(data_root, engine, &active_mods, &sdk, &stage_dir, true, console)?;
             initial_check.route.ok_or_else(|| {
                 anyhow::anyhow!("native-check returned no build route for compatible mods")
             })?
         } else {
-            stage_mods_to_dir(data_root, engine, &active_mods, &sdk, &stage_dir)?;
-            let recheck = run_check_with_needs(&tool_bin, &stage_dir, &sdk, cancel, console)?;
+            stage_mods_to_dir(data_root, engine, &active_mods, &sdk, &stage_dir, true, console)?;
+            let active_ids: HashSet<String> =
+                active_mods.iter().map(|m| m.manifest.id.clone()).collect();
+            let recheck =
+                run_check_with_needs(&tool_bin, &stage_dir, &active_ids, &sdk, cancel, console)?;
             recheck.route.ok_or_else(|| {
                 anyhow::anyhow!("native-check returned no build route after filtering incompatible mods")
             })?
@@ -907,48 +982,132 @@ fn build_native_pipeline(
             &|fraction| on_step(NativeBuildStep::InstallingToolchain { fraction }),
         )?;
 
+        let native_root = data_root.join("native");
         let slot = slot_dir_key(&commit, spec.target, target, &sdk.index.toolchain.rust);
-        let work_dir = data_root.join("native").join("w").join(&slot);
-        let cargo_home = data_root.join("native").join("c");
+        let work_dir = native_root.join("w").join(&slot);
+        let cargo_home = native_root.join("c");
+        check_work_dir_path_depth(&work_dir)?;
         std::fs::create_dir_all(&work_dir)?;
         std::fs::create_dir_all(&cargo_home)?;
 
-        on_step(NativeBuildStep::CompilingMods);
-        let built = run_native_build(
-            &tool_bin,
-            &tc,
-            &work_dir,
-            &cargo_home,
-            &tmp_root,
-            &package,
-            &stage_dir,
-            target,
-            options.mixins_from_source,
-            cancel,
-            &|id, done, total| {
-                on_step(NativeBuildStep::CompilingMod {
-                    id: id.to_string(),
-                    done,
-                    total,
-                });
-            },
-            console,
-        )
-        .map_err(|err| {
-            if let Some(blame) = err.blame {
-                anyhow::anyhow!(
-                    "Failed compiling native mod '{}' ({:?}): {}",
-                    blame.mod_id,
-                    blame.kind,
-                    err.message
+        // Generate Cargo.lock inside any staged mod directory that does not ship one yet
+        // (e.g. unpacked source mods), matching the original launcher's `native-lock` phase.
+        for bundle in &active_mods {
+            let staged_mod = stage_dir.join(&bundle.manifest.id);
+            if !staged_mod.join("Cargo.lock").exists() {
+                push_log(
+                    console,
+                    LogLevel::Info,
+                    format!("Generating Cargo.lock for native mod '{}'...", bundle.manifest.id),
+                );
+                run_native_lock(
+                    &tool_bin,
+                    &tc,
+                    &native_root,
+                    &cargo_home,
+                    &tmp_root,
+                    &staged_mod,
+                    false,
+                    cancel,
+                    console,
                 )
-            } else {
-                anyhow::anyhow!("Native mod build failed: {}", err.message)
+                .with_context(|| {
+                    format!(
+                        "Failed to lock dependencies for native mod '{}'",
+                        bundle.manifest.id
+                    )
+                })?;
             }
-        })?;
+        }
 
-        on_step(NativeBuildStep::VerifyingAndPublishing);
-        let verified = verify_built_outputs(&built, &package, &work_dir, &cargo_home, &tc)?;
+        let mut was_warm = dir_is_non_empty(&work_dir);
+        let mut retried_cold = false;
+        let (built, verified) = loop {
+            on_step(NativeBuildStep::CompilingMods);
+            let build_res = run_native_build(
+                &tool_bin,
+                &tc,
+                &work_dir,
+                &cargo_home,
+                &tmp_root,
+                &package,
+                &stage_dir,
+                target,
+                options.mixins_from_source,
+                cancel,
+                &|id, done, total| {
+                    on_step(NativeBuildStep::CompilingMod {
+                        id: id.to_string(),
+                        done,
+                        total,
+                    });
+                },
+                console,
+            );
+            cancel.check()?;
+            let built = match build_res {
+                Ok(built) => built,
+                Err(err) => {
+                    if err.blame.is_none() && was_warm && !retried_cold {
+                        push_log(
+                            console,
+                            LogLevel::Warn,
+                            format!(
+                                "Native build failed in a warm work directory ({}); clearing slot and retrying cold once...",
+                                err.message
+                            ),
+                        );
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        std::fs::create_dir_all(&work_dir)?;
+                        was_warm = false;
+                        retried_cold = true;
+                        continue;
+                    }
+                    if let Some(blame) = err.blame {
+                        bail!(
+                            "Failed compiling native mod '{}' ({:?}): {}",
+                            blame.mod_id,
+                            blame.kind,
+                            err.message
+                        );
+                    }
+                    bail!("Native mod build failed: {}", err.message);
+                }
+            };
+
+            on_step(NativeBuildStep::VerifyingAndPublishing);
+            match verify_built_outputs(
+                &built,
+                route,
+                &active_mods,
+                &commit,
+                &sdk.index.toolchain.rust,
+                engine,
+                &package,
+                &work_dir,
+                &cargo_home,
+                &tc,
+            ) {
+                Ok(verified) => break (built, verified),
+                Err(err) => {
+                    if was_warm && !retried_cold {
+                        push_log(
+                            console,
+                            LogLevel::Warn,
+                            format!(
+                                "Native build outputs failed verification in a warm work directory ({err}); clearing slot and retrying cold once..."
+                            ),
+                        );
+                        let _ = std::fs::remove_dir_all(&work_dir);
+                        std::fs::create_dir_all(&work_dir)?;
+                        was_warm = false;
+                        retried_cold = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        };
 
         let mut mod_records = Vec::new();
         let mut compiled_bundles = Vec::new();
@@ -1387,5 +1546,297 @@ mod tests {
         );
         assert_ne!(k1, k2);
         assert!(k1.starts_with("native-"));
+    }
+
+    #[test]
+    fn slot_key_is_10_hex_chars_and_windows_depth_guard_detects_long_paths() {
+        let key = slot_dir_key(
+            "814d486a73389a36d02a4e5b1e04e43edd13a439",
+            "x86_64-pc-windows-gnu",
+            NativeTarget::Client,
+            "1.99.1",
+        );
+        assert_eq!(key.len(), WORK_SLOT_HEX);
+        assert!(!work_dir_exceeds_windows_limit(Path::new("C:/sunrise/native/w/0123456789")));
+        let too_long = format!("C:/{}/native/w/0123456789", "a".repeat(120));
+        assert!(work_dir_exceeds_windows_limit(Path::new(&too_long)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_check_with_needs_fails_fast_when_same_need_repeats() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("sunrise-repeat-need-{}", uuid::Uuid::new_v4()));
+        let sdk_dir = tmp.join("sdk");
+        std::fs::create_dir_all(&sdk_dir).unwrap();
+        let surface_bytes = b"{}";
+        std::fs::write(sdk_dir.join("surface.json"), surface_bytes).unwrap();
+        let surface_sha = crate::security::sha256_bytes(surface_bytes);
+
+        let script = tmp.join("cargo-sunrise-mod");
+        let calls_file = tmp.join("calls.txt");
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+read -r plan
+echo x >> "{calls}"
+printf '{{"contract":2,"route":null,"mods":[{{"id":"demo","needs":"surface"}}]}}
+'
+"#,
+            calls = calls_file.display()
+        );
+        std::fs::write(&script, script_body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let commit = "814d486a73389a36d02a4e5b1e04e43edd13a439";
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "surface.json".into(),
+            sdk::SdkAsset {
+                sha256: surface_sha,
+                size: surface_bytes.len() as u64,
+                kind: "surface".into(),
+                codec: "none".into(),
+                target: None,
+                side: None,
+            },
+        );
+        let cached_sdk = CachedSdk {
+            index: sdk::SdkIndex {
+                schema: 1,
+                package_format: 6,
+                build: sdk::SdkBuildInfo {
+                    commit: commit.into(),
+                    game: "26.3".into(),
+                    date: "2026-12-02".into(),
+                    nightly: None,
+                },
+                toolchain: sdk::SdkToolchainInfo {
+                    rust: "1.99.1".into(),
+                },
+                mixins: sdk::SdkMixinsInfo {
+                    rev: "e".repeat(40),
+                    patch: String::new(),
+                },
+                assets,
+                inputs: sdk::SdkInputs::default(),
+            },
+            sha256: "0".repeat(64),
+            dir: sdk_dir,
+            base: sdk::SdkBase::Dir(tmp.clone()),
+            engine: EngineId::new("sunrise"),
+        };
+        let expected_ids = HashSet::from(["demo".to_string()]);
+        let console = Arc::new(Mutex::new(LogBuffer::new()));
+        let cancel = NativeBuildCancellation::new();
+
+        let err = run_check_with_needs(
+            &script,
+            &tmp,
+            &expected_ids,
+            &cached_sdk,
+            &cancel,
+            &console,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already supplied"), "got: {err}");
+        // Must have stopped after 2 calls (initial + 1 retry with surface), not 4
+        let call_count = std::fs::read_to_string(&calls_file).unwrap().lines().count();
+        assert_eq!(call_count, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipeline_runs_native_lock_for_lockless_mod_and_retries_cold_on_warm_slot_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(spec) = current_host_spec() else {
+            return;
+        };
+        if check_system_linker(NativeTarget::Server).is_err() {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!("sunrise-e2e-native-{}", uuid::Uuid::new_v4()));
+        let engine = EngineId::new("sunrise");
+        let commit = "814d486a73389a36d02a4e5b1e04e43edd13a439";
+        let rust_ver = "1.99.1";
+
+        // 1. Seed cached sdk.json so fetch_sdk_index runs offline with zero env vars
+        let sdk_dir = tmp.join("native/sdk/sunrise").join(commit);
+        std::fs::create_dir_all(&sdk_dir).unwrap();
+        let sdk_json = serde_json::json!({
+            "schema": 1,
+            "package_format": 6,
+            "build": { "commit": commit, "game": "26.3", "date": "2026-12-02" },
+            "toolchain": { "rust": rust_ver },
+            "mixins": { "rev": "e".repeat(40), "patch": "" },
+            "assets": {},
+            "inputs": { "routes": { "api": { "sdk": ["runtime", "api"] } } }
+        });
+        let sdk_bytes = serde_json::to_vec(&sdk_json).unwrap();
+        let sdk_sha = crate::security::sha256_bytes(&sdk_bytes);
+        std::fs::write(sdk_dir.join("sdk.json"), &sdk_bytes).unwrap();
+
+        // 2. Seed stamped runtime + api slices for Server target
+        let unit = format!("{commit}-{}-server", spec.target);
+        let unit_dir = tmp.join("native/s/sunrise").join(&unit);
+        let rt_dir = unit_dir.join("runtime");
+        let api_dir = unit_dir.join("api");
+        std::fs::create_dir_all(rt_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&api_dir).unwrap();
+        let slice_exe = publish::engine_exe_name(&engine, NativeTarget::Client);
+        let rt_bin = rt_dir.join("bin").join(&slice_exe);
+        std::fs::write(&rt_bin, b"prebuilt-server-bin").unwrap();
+        std::fs::write(api_dir.join("api.txt"), b"ok").unwrap();
+
+        let write_stamp = |slice_path: &Path, asset_name: &str, files: serde_json::Value| {
+            let mut os = slice_path.as_os_str().to_owned();
+            os.push(".stamp");
+            let stamp = serde_json::json!({
+                "index_sha256": sdk_sha,
+                "asset": asset_name,
+                "files": files,
+            });
+            std::fs::write(PathBuf::from(os), serde_json::to_vec(&stamp).unwrap()).unwrap();
+        };
+        write_stamp(
+            &rt_dir,
+            &format!("runtime-{}-server.tar.xz", spec.target),
+            serde_json::json!({ format!("bin/{slice_exe}"): b"prebuilt-server-bin".len() as u64 }),
+        );
+        write_stamp(
+            &api_dir,
+            &format!("api-{}-server.tar.xz", spec.target),
+            serde_json::json!({ "api.txt": 2u64 }),
+        );
+
+        // 3. Seed fake managed toolchain so ensure_toolchain_installed succeeds offline
+        let tc_dir = tmp.join("native/r").join(format!("{rust_ver}-{}", spec.target));
+        std::fs::create_dir_all(tc_dir.join("bin")).unwrap();
+        std::fs::write(tc_dir.join("bin/rustc"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(tc_dir.join("bin/cargo"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(tc_dir.join(".installed"), rust_ver).unwrap();
+
+        // 4. Seed warm work slot with a sentinel file to trigger warm-slot cold retry
+        let slot = slot_dir_key(commit, spec.target, NativeTarget::Server, rust_ver);
+        let work_dir = tmp.join("native/w").join(&slot);
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let warm_sentinel = work_dir.join("stale-warm-marker");
+        std::fs::write(&warm_sentinel, b"warm").unwrap();
+
+        // 5. Place base binary + mock cargo-sunrise-mod right beside it
+        let base_dir = tmp.join("base");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let base_bin = base_dir.join(&slice_exe);
+        std::fs::write(&base_bin, b"base-bin").unwrap();
+
+        let lock_log = tmp.join("lock-called.txt");
+        let lib_out = work_dir.join("libdemo.so");
+        let lib_bytes = b"compiled-demo-dylib";
+        let lib_sha = crate::security::sha256_bytes(lib_bytes);
+        let identity = format!("{commit} demo 1.0.0 {rust_ver} src123 none unwind");
+
+        let tool_script = base_dir.join("cargo-sunrise-mod");
+        let script_body = format!(
+            r#"#!/bin/sh
+set -eu
+cmd="$1"
+read -r plan
+if [ "$cmd" = "native-check" ]; then
+  printf '{{"contract":2,"route":"prebuilt-api","mods":[{{"id":"demo","verdict":{{"kind":"made-for"}}}}]}}
+'
+  exit 0
+fi
+if [ "$cmd" = "native-lock" ]; then
+  echo locked >> "{lock_log}"
+  printf '{{"contract":2,"ok":true}}
+'
+  exit 0
+fi
+if [ "$cmd" = "native-build" ]; then
+  if [ -f "{warm_sentinel}" ]; then
+    printf '{{"event":"failed","error":"stale warm slot cache"}}
+'
+    exit 1
+  fi
+  printf '%s' "compiled-demo-dylib" > "{lib_out}"
+  printf '{{"event":"built","route":"prebuilt-api","binary":"{rt_bin}","libraries":["{lib_out}"],"mods":["demo"],"records":[{{"file":"libdemo.so","sha256":"{lib_sha}","kind":"mod","mod":"demo","identity":"{identity}"}}],"internals":{{}},"mixins":"{mixins}"}}
+'
+  exit 0
+fi
+exit 2
+"#,
+            lock_log = lock_log.display(),
+            warm_sentinel = warm_sentinel.display(),
+            lib_out = lib_out.display(),
+            rt_bin = rt_bin.display(),
+            lib_sha = lib_sha,
+            identity = identity,
+            mixins = "e".repeat(40),
+        );
+        std::fs::write(&tool_script, script_body).unwrap();
+        std::fs::set_permissions(&tool_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 6. Create lockless native mod directory (no Cargo.lock!)
+        let mod_src = tmp.join("mods_input/demo");
+        std::fs::create_dir_all(&mod_src).unwrap();
+        std::fs::write(
+            mod_src.join("sunrise-mod.toml"),
+            format!("id = 'demo'\nname = 'Demo'\nversion = '1.0.0'\n[native]\ngame = '26.3'\nsunrise = '{commit}'\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            mod_src.join("Cargo.toml"),
+            "[package]\nname = 'demo'\nversion = '1.0.0'\nedition = '2024'\n",
+        )
+        .unwrap();
+
+        let base_build = GameBuild {
+            id: "sunrise:dev-2026-12-02-814d486".into(),
+            engine: engine.clone(),
+            version: "dev-2026-12-02-814d486".into(),
+            channel: BuildChannel::Dev,
+            installed: true,
+            prepared: false,
+            extras_enabled: true,
+            binary_path: Some(base_bin),
+            resources_dir: None,
+            download_url: None,
+            sha256: None,
+            commit: Some(commit.into()),
+            published_at: None,
+        };
+
+        let console = Arc::new(Mutex::new(LogBuffer::new()));
+        let cancel = NativeBuildCancellation::new();
+        let bundle = read_bundle(&mod_src).unwrap();
+
+        let (outcome, pub_dir) = build_native_pipeline(
+            &tmp,
+            &engine,
+            &base_build,
+            vec![bundle],
+            NativeTarget::Server,
+            &NativeBuildOptions::default(),
+            &cancel,
+            &|_| {},
+            &console,
+        )
+        .unwrap();
+
+        assert!(!outcome.reused);
+        assert_eq!(outcome.built_mods, vec!["demo"]);
+        assert!(outcome.binary_path.is_file());
+        assert!(pub_dir.join("libdemo.so").is_file());
+        // native-lock was invoked for the lockless mod
+        assert!(lock_log.is_file());
+        // warm sentinel was wiped during cold retry
+        assert!(!warm_sentinel.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
