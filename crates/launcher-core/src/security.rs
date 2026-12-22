@@ -30,6 +30,8 @@ pub const ALLOWED_HOSTS: &[&str] = &[
     "libraries.minecraft.net",
     "gitlab.com",
     "dl.playhorizon.dev",
+    "playhorizon.dev",
+    "horizon-rust.github.io",
     "static.rust-lang.org",
 ];
 

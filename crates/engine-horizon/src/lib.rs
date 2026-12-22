@@ -39,7 +39,7 @@ impl EngineAdapter for HorizonEngine {
     }
 
     fn repository_url(&self) -> &str {
-        "https://gitlab.com/horizon-rust/horizon"
+        "https://github.com/horizon-rust/horizon"
     }
 
     fn default_data_subdir(&self) -> &str {
@@ -75,7 +75,7 @@ impl EngineAdapter for HorizonEngine {
                 extras_enabled: false,
                 binary_path: None,
                 resources_dir: None,
-                download_url: Some("https://gitlab.com/horizon-rust/horizon".into()),
+                download_url: Some("https://github.com/horizon-rust/horizon/releases".into()),
                 sha256: None,
                 commit: None,
                 published_at: None,
@@ -90,7 +90,7 @@ impl EngineAdapter for HorizonEngine {
                 extras_enabled: false,
                 binary_path: None,
                 resources_dir: None,
-                download_url: Some("https://gitlab.com/horizon-rust/horizon".into()),
+                download_url: Some("https://github.com/horizon-rust/horizon/releases".into()),
                 sha256: None,
                 commit: None,
                 published_at: None,
@@ -131,23 +131,7 @@ impl EngineAdapter for HorizonEngine {
             .unwrap_or_else(|| PathBuf::from(exe_name("horizon-client")));
 
         let mut args = Vec::new();
-        let resolved_resources = build
-            .resources_dir
-            .as_ref()
-            .filter(|p| p.is_dir())
-            .cloned()
-            .or_else(|| {
-                program
-                    .parent()
-                    .map(|p| p.join("resources"))
-                    .filter(|p| p.is_dir())
-            })
-            .or_else(|| {
-                program
-                    .parent()
-                    .map(|p| p.join(".local").join("horizon-client").join("26.3"))
-                    .filter(|p| p.is_dir())
-            });
+        let resolved_resources = resolve_horizon_resources_dir(build, &program);
         if let Some(resources_dir) = resolved_resources {
             args.push("--resources".into());
             args.push(resources_dir.to_string_lossy().to_string());
@@ -188,26 +172,57 @@ impl EngineAdapter for HorizonEngine {
         &self,
         server_dir: &Path,
         build: &GameBuild,
-        _port: u16,
+        port: u16,
     ) -> Result<LaunchCommand> {
         let server_exe = exe_name("horizon-server");
-        let program = build
+        let sibling_server = build
             .binary_path
             .as_ref()
             .and_then(|p| p.parent().map(|dir| dir.join(&server_exe)))
-            .unwrap_or_else(|| PathBuf::from(server_exe));
+            .filter(|p| p.is_file());
 
         let server_dir_str = server_dir.to_string_lossy().to_string();
         let mut env = HashMap::new();
         env.insert("HORIZON_HOME".into(), server_dir_str.clone());
 
+        if let Some(program) = sibling_server {
+            return Ok(LaunchCommand {
+                program,
+                args: vec!["--dir".into(), server_dir_str, "run".into()],
+                env,
+                working_dir: server_dir.to_path_buf(),
+                pre_launch_command: None,
+                wrapper_command: None,
+            });
+        }
+
+        // Standard Horizon client releases (Windows/macOS/Linux) run dedicated servers via
+        // `horizon-client --resources <dir> --dedicated --nogui` when `horizon-server` is absent.
+        if let Some(client_bin) = build.binary_path.as_ref() {
+            let mut args = Vec::new();
+            if let Some(resources_dir) = resolve_horizon_resources_dir(build, client_bin) {
+                args.push("--resources".into());
+                args.push(resources_dir.to_string_lossy().to_string());
+            }
+            args.push("--dedicated".into());
+            args.push("--nogui".into());
+            if port != 0 && port != 25565 {
+                args.push("--port".into());
+                args.push(port.to_string());
+            }
+            return Ok(LaunchCommand {
+                program: client_bin.clone(),
+                args,
+                env,
+                working_dir: server_dir.to_path_buf(),
+                pre_launch_command: None,
+                wrapper_command: None,
+            });
+        }
+
         Ok(LaunchCommand {
-            program,
-            args: vec![
-                "--dir".into(),
-                server_dir_str,
-                "run".into(),
-            ],
+            program: PathBuf::from(server_exe),
+            args: vec!["--dir".into(), server_dir_str, "run".into()],
             env,
             working_dir: server_dir.to_path_buf(),
             pre_launch_command: None,
@@ -224,6 +239,21 @@ fn exe_name(base: &str) -> String {
     }
 }
 
+fn resolve_horizon_resources_dir(build: &GameBuild, program: &Path) -> Option<PathBuf> {
+    build
+        .resources_dir
+        .as_ref()
+        .filter(|p| p.is_dir())
+        .cloned()
+        .or_else(|| {
+            program
+                .parent()
+                .map(|p| p.join("resources"))
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| program.parent().and_then(launcher_core::mc_install::find_horizon_local_resources))
+}
+
 /// Mod provider for `horizon-rust-mod-rewrites` native Rust mods.
 pub struct HorizonModProvider;
 
@@ -237,7 +267,13 @@ impl ModProvider for HorizonModProvider {
     }
 
     fn supported_kinds(&self) -> Vec<ModKind> {
-        vec![ModKind::NativeMod, ModKind::ContentMod]
+        vec![
+            ModKind::NativeMod,
+            ModKind::ContentMod,
+            ModKind::ResourcePack,
+            ModKind::ShaderPack,
+            ModKind::DataPack,
+        ]
     }
 
     fn curated_catalog(&self) -> Vec<ModEntry> {
@@ -286,9 +322,7 @@ impl ModProvider for HorizonModProvider {
     }
 
     fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
-        if engine.as_str() != HORIZON_ENGINE_ID
-            || !matches!(kind, ModKind::NativeMod | ModKind::ContentMod)
-        {
+        if engine.as_str() != HORIZON_ENGINE_ID {
             return Ok(Vec::new());
         }
         let q = query.trim().to_ascii_lowercase();
@@ -363,5 +397,45 @@ mod tests {
             .unwrap();
         assert_eq!(cmd.args, vec!["--dir", "/tmp/srv", "run"]);
         assert_eq!(cmd.env.get("HORIZON_HOME").map(String::as_str), Some("/tmp/srv"));
+    }
+
+    #[test]
+    fn uses_github_repository_url_and_dynamic_lock_resources() {
+        let engine = HorizonEngine::new();
+        assert_eq!(engine.repository_url(), "https://github.com/horizon-rust/horizon");
+
+        let dir = std::env::temp_dir().join(format!("horizon-res-test-{}", std::process::id()));
+        let res_dir = dir.join(".local").join("horizon-client").join("26.4.1");
+        std::fs::create_dir_all(&res_dir).unwrap();
+        std::fs::write(
+            dir.join("research-lock.json"),
+            r#"{"minecraft":{"version":"26.4.1","client_sha1":"abc"}}"#,
+        )
+        .unwrap();
+        let bin = dir.join(exe_name("horizon-client"));
+        std::fs::write(&bin, b"bin").unwrap();
+
+        let mut build = engine.default_builds()[0].clone();
+        build.binary_path = Some(bin.clone());
+        let inst = Instance::new("Horizon 26.4", "Horizon", engine.id(), Path::new("/tmp/h"));
+        let profile = LocalProfile::new("Capy");
+
+        let cmd = engine
+            .build_client_command(&inst, &build, &profile, &inst.launch_options, None)
+            .unwrap();
+        assert!(cmd.args.contains(&"--resources".to_string()));
+        assert!(cmd.args.contains(&res_dir.to_string_lossy().to_string()));
+
+        // Server command falls back to `horizon-client --dedicated --nogui` when horizon-server is absent
+        let srv_cmd = engine
+            .build_server_command(Path::new("/tmp/srv"), &build, 25570)
+            .unwrap();
+        assert_eq!(srv_cmd.program, bin);
+        assert!(srv_cmd.args.contains(&"--dedicated".to_string()));
+        assert!(srv_cmd.args.contains(&"--nogui".to_string()));
+        assert!(srv_cmd.args.contains(&"--port".to_string()));
+        assert!(srv_cmd.args.contains(&"25570".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
