@@ -526,6 +526,36 @@ pub fn check_prepared_resources(client_binary: Option<&Path>, prepared_dir: &Pat
     .any(|marker| prepared_dir.join(marker).is_file())
 }
 
+/// Resolves Horizon's local prepared resources directory under `<parent>/.local/horizon-client/<version>`,
+/// preferring the Minecraft version pinned by `research-lock.json` beside the binary and falling back
+/// to scanning `.local/horizon-client/` for the newest prepared directory.
+pub fn find_horizon_local_resources(parent: &Path) -> Option<PathBuf> {
+    let base = parent.join(".local").join("horizon-client");
+    if let Some(pins) = LockPins::read(parent) {
+        let pinned = base.join(&pins.version);
+        if pinned.is_dir() {
+            return Some(pinned);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(&base) {
+        let mut dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        if let Some(marked) = dirs.iter().rev().find(|d| {
+            d.join("horizon-resources.json").is_file() || d.join("horizon-data.bin").is_file()
+        }) {
+            return Some(marked.clone());
+        }
+        if let Some(last) = dirs.into_iter().last() {
+            return Some(last);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 struct LockPins {
     version: String,

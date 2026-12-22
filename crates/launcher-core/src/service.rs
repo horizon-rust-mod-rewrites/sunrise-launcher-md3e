@@ -284,10 +284,9 @@ impl LauncherService {
                 build.resources_dir = Some(default_prep);
             } else if let Some(parent) = base_binary.as_deref().and_then(|p| p.parent()) {
                 let sibling_res = parent.join("resources");
-                let horizon_res = parent.join(".local").join("horizon-client").join("26.3");
                 if sibling_res.is_dir() {
                     build.resources_dir = Some(sibling_res);
-                } else if horizon_res.is_dir() {
+                } else if let Some(horizon_res) = crate::mc_install::find_horizon_local_resources(parent) {
                     build.resources_dir = Some(horizon_res);
                 }
             }

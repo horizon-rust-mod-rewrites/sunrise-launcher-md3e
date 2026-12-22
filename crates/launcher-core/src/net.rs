@@ -384,21 +384,203 @@ pub fn fetch_github_releases(owner_repo: &str, engine: &EngineId) -> Result<Vec<
     Ok(parse_gh_releases(releases, engine, false))
 }
 
-/// Fetches official Horizon Rust releases from `https://dl.playhorizon.dev/releases.json`
-/// (mirroring `https://gitlab.com/horizon-rust/horizon`) with `SHA256SUMS` verification.
+/// Minimal standard Base64 decoder (RFC 4648, ignores ASCII whitespace) for Horizon signed envelopes.
+fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => bail!("Invalid base64 byte in signed Horizon envelope"),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct HorizonSignedEnvelope {
+    payload: String,
+}
+
+#[derive(Deserialize)]
+struct HorizonDistReleases {
+    #[serde(default)]
+    bases: Vec<String>,
+    #[serde(default)]
+    tags: Vec<HorizonDistTag>,
+}
+
+#[derive(Deserialize)]
+struct HorizonDistTag {
+    tag: String,
+    #[serde(default)]
+    files: Vec<HorizonDistFile>,
+}
+
+#[derive(Deserialize)]
+struct HorizonDistFile {
+    name: String,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HorizonDistRegistry {
+    #[serde(default)]
+    bases: Vec<String>,
+    index: HorizonDistIndexRef,
+}
+
+#[derive(Deserialize)]
+struct HorizonDistIndexRef {
+    sha256: String,
+}
+
+fn expand_horizon_dist_url(base_template: &str, tag: &str, file: &str) -> String {
+    if base_template.contains("{tag}") || base_template.contains("{file}") {
+        base_template
+            .replace("{tag}", tag)
+            .replace("{file}", file)
+    } else {
+        format!("{}/{}/{}", base_template.trim_end_matches('/'), tag, file)
+    }
+}
+
+fn extract_tag_date(tag: &str) -> Option<DateTime<Utc>> {
+    // Parse YYYY-MM-DD from tags like `nightly-2026-12-20-c666da0`
+    let bytes = tag.as_bytes();
+    for i in 0..bytes.len().saturating_sub(9) {
+        let slice = &tag[i..i + 10];
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(slice, "%Y-%m-%d") {
+            return date
+                .and_hms_opt(0, 0, 0)
+                .map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
+        }
+    }
+    None
+}
+
+fn extract_tag_short_commit(tag: &str) -> Option<String> {
+    let last = tag.rsplit('-').next()?;
+    if (7..=40).contains(&last.len()) && last.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(last.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn parse_horizon_dist_releases(envelope_bytes: &[u8], engine: &EngineId) -> Result<Vec<GameBuild>> {
+    let envelope: HorizonSignedEnvelope = serde_json::from_slice(envelope_bytes)?;
+    let payload_bytes = decode_base64(&envelope.payload)?;
+    let dist: HorizonDistReleases = serde_json::from_slice(&payload_bytes)?;
+    let base = dist
+        .bases
+        .first()
+        .map(String::as_str)
+        .unwrap_or("https://dl.playhorizon.dev/{tag}/{file}");
+
+    let mut builds = Vec::new();
+    for entry in dist.tags {
+        if is_non_game_release_tag(&entry.tag) {
+            continue;
+        }
+        let assets: Vec<GhAsset> = entry
+            .files
+            .into_iter()
+            .map(|f| {
+                let url = expand_horizon_dist_url(base, &entry.tag, &f.name);
+                let digest = f
+                    .sha256
+                    .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(|h| format!("sha256:{}", h.to_ascii_lowercase()));
+                GhAsset {
+                    name: f.name,
+                    browser_download_url: url,
+                    digest,
+                }
+            })
+            .collect();
+
+        let Some(asset) = select_platform_asset(&assets) else {
+            continue;
+        };
+        if verify_safe_url(&asset.browser_download_url).is_err() {
+            continue;
+        }
+
+        let lower_tag = entry.tag.to_ascii_lowercase();
+        let channel = if lower_tag.contains("nightly") {
+            BuildChannel::Nightly
+        } else if lower_tag.starts_with("dev") || lower_tag.contains("-dev") {
+            BuildChannel::Dev
+        } else {
+            BuildChannel::Stable
+        };
+
+        let sha256 = asset
+            .digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .map(str::to_string);
+
+        builds.push(GameBuild {
+            id: format!("{}:{}", engine.as_str(), entry.tag),
+            engine: engine.clone(),
+            version: entry.tag.clone(),
+            channel,
+            installed: false,
+            prepared: false,
+            extras_enabled: false,
+            binary_path: None,
+            resources_dir: None,
+            download_url: Some(asset.browser_download_url.clone()),
+            sha256,
+            commit: extract_tag_short_commit(&entry.tag),
+            published_at: extract_tag_date(&entry.tag),
+        });
+    }
+
+    Ok(builds)
+}
+
+/// Fetches official Horizon Rust releases from `https://dl.playhorizon.dev/dist/releases.json`
+/// (signed distribution manifest with embedded SHA-256 digests), falling back to GitHub Releases
+/// at `https://github.com/horizon-rust/horizon` if the distribution endpoint is unavailable.
 pub fn fetch_horizon_releases(engine: &EngineId) -> Result<Vec<GameBuild>> {
-    let url = "https://dl.playhorizon.dev/releases.json";
-    let resp = safe_get(url, Some("application/json"), 30)?;
-    let releases: Vec<GhRelease> = resp.into_json()?;
-    Ok(parse_gh_releases(releases, engine, true))
+    let dist_url = "https://dl.playhorizon.dev/dist/releases.json";
+    if let Ok(bytes) = fetch_safe_bytes(dist_url, 30)
+        && let Ok(builds) = parse_horizon_dist_releases(&bytes, engine)
+        && !builds.is_empty()
+    {
+        return Ok(builds);
+    }
+    fetch_github_releases("horizon-rust/horizon", engine)
 }
 
 /// Fetches releases for an engine from its configured repository URL (GitHub or Horizon's
-/// official GitLab / `dl.playhorizon.dev` distribution).
+/// official `dl.playhorizon.dev/dist/releases.json` distribution).
 pub fn fetch_engine_releases(repo_url: &str, engine: &EngineId) -> Result<Vec<GameBuild>> {
     verify_safe_url(repo_url)?;
     let trimmed = repo_url.trim_end_matches('/');
-    if trimmed == "https://gitlab.com/horizon-rust/horizon"
+    if trimmed == "https://github.com/horizon-rust/horizon"
+        || trimmed == "https://gitlab.com/horizon-rust/horizon"
         || trimmed.starts_with("https://dl.playhorizon.dev")
     {
         return fetch_horizon_releases(engine);
@@ -707,21 +889,38 @@ fn store_cached_registry(key: &str, entries: &[ModEntry]) {
     }
 }
 
-/// Fetches the live Horizon Mod Registry from `https://dl.playhorizon.dev/mods/index.json`
-/// (cached in memory for 5 minutes).
-pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
-    if let Some(cached) = get_cached_registry("horizon", engine) {
-        return Ok(cached);
+fn extract_horizon_native_pin(api: &str) -> Option<String> {
+    // Horizon native mod API strings have the form `native-1/<horizon_commit>/<mixins_commit>`
+    let mut parts = api.split('/');
+    let prefix = parts.next()?;
+    if !prefix.starts_with("native-") {
+        return None;
     }
-    let url = "https://dl.playhorizon.dev/mods/index.json";
-    let resp = safe_get(url, None, 20)?;
-    let val: serde_json::Value = resp.into_json()?;
-    let mirror_base = val["mirror_base"]
-        .as_str()
-        .unwrap_or("https://dl.playhorizon.dev/mods")
-        .trim_end_matches('/');
+    let commit = parts.next()?;
+    if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(commit.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn parse_horizon_mod_index(val: &serde_json::Value, engine: &EngineId) -> Vec<ModEntry> {
+    let mut revoked_projects = std::collections::HashSet::new();
+    let mut revoked_hashes = std::collections::HashSet::new();
+    if let Some(revoked) = val.get("revoked").and_then(|v| v.as_array()) {
+        for entry in revoked {
+            let id = entry["id"].as_str().unwrap_or("");
+            if let Some(hash) = entry["sha256"].as_str().filter(|h| !h.is_empty()) {
+                revoked_hashes.insert(hash.to_ascii_lowercase());
+            } else if !id.is_empty() {
+                revoked_projects.insert(id.to_string());
+            }
+        }
+    }
+
     let items = val
-        .get("mods")
+        .get("projects")
+        .or_else(|| val.get("mods"))
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
@@ -730,36 +929,57 @@ pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
     for item in items {
         let id = item["id"].as_str().unwrap_or("").to_string();
         let name = item["name"].as_str().unwrap_or(&id).to_string();
-        if id.is_empty() && name.is_empty() {
+        if (id.is_empty() && name.is_empty()) || revoked_projects.contains(&id) {
             continue;
         }
         let kind = parse_mod_kind(item["kind"].as_str().unwrap_or("native-mod"));
-        let download_url = item["file"]
-            .as_str()
-            .map(|f| format!("{mirror_base}/files/{}", f.trim_start_matches('/')))
-            .or_else(|| {
-                item["download_url"]
+
+        // Horizon's `versions` array is ordered newest-first; pick the first non-revoked version.
+        let latest_ver = item["versions"].as_array().and_then(|versions| {
+            versions.iter().find(|v| {
+                let hash = v["file"]["sha256"]
                     .as_str()
-                    .or_else(|| item["url"].as_str())
-                    .map(str::to_string)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                hash.is_empty() || !revoked_hashes.contains(&hash)
             })
-            .filter(|u| verify_safe_url(u).is_ok());
-        let raw_icon = item["icon_url"]
+        });
+
+        let download_url = latest_ver
+            .and_then(|v| v["file"]["url"].as_str())
+            .or_else(|| item["download_url"].as_str())
+            .or_else(|| item["url"].as_str())
+            .filter(|u| verify_safe_url(u).is_ok())
+            .map(str::to_string);
+
+        let sha256 = latest_ver
+            .and_then(|v| v["file"]["sha256"].as_str())
+            .or_else(|| item["sha256"].as_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        let version = latest_ver
+            .and_then(|v| v["version"].as_str())
+            .or_else(|| item["version"].as_str())
+            .unwrap_or("latest")
+            .to_string();
+
+        let icon_url = item["icon"]
             .as_str()
-            .or_else(|| item["icon"].as_str())
+            .or_else(|| item["icon_url"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(|s| {
                 if s.starts_with("https://") {
                     s.to_string()
                 } else {
-                    format!("{mirror_base}/{}", s.trim_start_matches('/'))
+                    format!(
+                        "https://horizon-rust.github.io/horizon-mods/{}",
+                        s.trim_start_matches('/')
+                    )
                 }
             })
-            .or_else(|| {
-                (!id.is_empty()).then(|| {
-                    format!("{mirror_base}/pages/icons/{}.png", sanitize_path_segment(&id))
-                })
-            });
-        let icon_url = raw_icon.filter(|u| verify_safe_url(u).is_ok());
+            .filter(|u| verify_safe_url(u).is_ok());
+
         let author = item["authors"]
             .as_array()
             .and_then(|a| a.first())
@@ -768,17 +988,33 @@ pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             .unwrap_or("horizon-community")
             .to_string();
 
-        let uses_mixins = item["uses_mixins"].as_bool().unwrap_or(false);
+        let native_pin = latest_ver
+            .and_then(|v| v["api"].as_str())
+            .and_then(extract_horizon_native_pin);
+
+        let uses_mixins = item["uses_mixins"].as_bool().unwrap_or(false)
+            || latest_ver
+                .and_then(|v| v["capabilities"].as_array())
+                .is_some_and(|caps| {
+                    caps.iter().any(|c| {
+                        c.as_str()
+                            .is_some_and(|s| s.to_ascii_lowercase().contains("mixin"))
+                    })
+                });
 
         out.push(ModEntry {
-            id: if id.is_empty() { sanitize_path_segment(&name) } else { id },
+            id: if id.is_empty() {
+                sanitize_path_segment(&name)
+            } else {
+                id
+            },
             name,
             summary: item["summary"]
                 .as_str()
                 .or_else(|| item["description"].as_str())
                 .unwrap_or("Horizon mod registry entry")
                 .to_string(),
-            version: item["version"].as_str().unwrap_or("latest").to_string(),
+            version,
             author,
             kind,
             source: "Horizon Registry".into(),
@@ -787,14 +1023,50 @@ pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
             installed_path: None,
             download_url,
             icon_url,
-            sha256: item["sha256"].as_str().map(str::to_string),
+            sha256,
             sha512: item["sha512"].as_str().map(str::to_string),
             update_available: None,
-            native_pin: None,
+            native_pin,
             uses_mixins,
             compatible_builds: Vec::new(),
         });
     }
+    out
+}
+
+/// Fetches the live Horizon Mod Registry via `https://dl.playhorizon.dev/dist/registry.json`
+/// -> content-addressed `objects/<sha256>` index with SHA-256 verification (cached for 5 minutes).
+pub fn fetch_horizon_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
+    if let Some(cached) = get_cached_registry("horizon", engine) {
+        return Ok(cached);
+    }
+    let pointer_url = "https://dl.playhorizon.dev/dist/registry.json";
+    let pointer_bytes = fetch_safe_bytes(pointer_url, 20)?;
+    let envelope: HorizonSignedEnvelope = serde_json::from_slice(&pointer_bytes)?;
+    let payload_bytes = decode_base64(&envelope.payload)?;
+    let pointer: HorizonDistRegistry = serde_json::from_slice(&payload_bytes)?;
+
+    let expected_sha = pointer.index.sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Horizon registry pointer returned invalid index SHA-256");
+    }
+
+    let base = pointer
+        .bases
+        .first()
+        .map(String::as_str)
+        .unwrap_or("https://dl.playhorizon.dev/mods/{tag}/{file}");
+    let index_url = expand_horizon_dist_url(base, "objects", &expected_sha);
+    let index_bytes = fetch_safe_bytes(&index_url, 45)?;
+    let actual_sha = sha256_bytes(&index_bytes);
+    if actual_sha != expected_sha {
+        bail!(
+            "Horizon mod registry SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+        );
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(&index_bytes)?;
+    let out = parse_horizon_mod_index(&val, engine);
     store_cached_registry("horizon", &out);
     Ok(out)
 }
@@ -1546,5 +1818,132 @@ mod tests {
         assert!(err.to_string().contains("[native]"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_horizon_signed_dist_releases_envelope() {
+        let payload = serde_json::json!({
+            "format": 2,
+            "role": "releases",
+            "bases": ["https://dl.playhorizon.dev/{tag}/{file}"],
+            "tags": [
+                {
+                    "tag": "launcher@0.2.112",
+                    "files": [
+                        { "name": "horizon-launcher-windows-x64.zip", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+                    ]
+                },
+                {
+                    "tag": "nightly-2026-12-20-c666da0",
+                    "minecraft": "26.3",
+                    "files": [
+                        { "name": "horizon-linux-x86_64.tar.gz", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" },
+                        { "name": "horizon-windows-x64.zip", "sha256": "2222222222222222222222222222222222222222222222222222222222222222" },
+                        { "name": "horizon-macos-arm64.zip", "sha256": "3333333333333333333333333333333333333333333333333333333333333333" },
+                        { "name": "horizon-server-linux-x86_64.tar.gz", "sha256": "4444444444444444444444444444444444444444444444444444444444444444" }
+                    ]
+                }
+            ]
+        });
+        // Base64 encode payload using a small helper
+        fn b64(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let n = (u32::from(chunk[0]) << 16)
+                    | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                    | u32::from(*chunk.get(2).unwrap_or(&0));
+                out.push(TABLE[((n >> 18) & 63) as usize] as char);
+                out.push(TABLE[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        }
+        let envelope = serde_json::json!({
+            "payload": b64(&serde_json::to_vec(&payload).unwrap()),
+            "signatures": []
+        });
+        let builds = parse_horizon_dist_releases(
+            &serde_json::to_vec(&envelope).unwrap(),
+            &EngineId::new("horizon"),
+        )
+        .unwrap();
+        assert_eq!(builds.len(), 1);
+        let b = &builds[0];
+        assert_eq!(b.version, "nightly-2026-12-20-c666da0");
+        assert_eq!(b.channel, BuildChannel::Nightly);
+        assert_eq!(b.commit.as_deref(), Some("c666da0"));
+        assert!(b.download_url.as_deref().unwrap().starts_with("https://dl.playhorizon.dev/nightly-2026-12-20-c666da0/horizon-"));
+        assert!(b.sha256.is_some());
+    }
+
+    #[test]
+    fn parses_horizon_mod_index_projects_and_respects_revocations() {
+        let index = serde_json::json!({
+            "schema": 1,
+            "projects": [
+                {
+                    "id": "3dskinlayers",
+                    "kind": "native-mod",
+                    "name": "3dskinlayers",
+                    "summary": "3D skin layers",
+                    "authors": ["horizon-rust", "sparticle"],
+                    "icon": "https://horizon-rust.github.io/horizon-mods/icons/3dskinlayers.png?v=123",
+                    "versions": [
+                        {
+                            "version": "1.0.1",
+                            "api": "native-1/f00125f61f794aaa3d4e950d301f353b35b6ee3d/e59da9094f0c2fdda6c627fe9eff22dec6a906f0",
+                            "file": {
+                                "name": "3dskinlayers-1.0.1.hmod",
+                                "url": "https://github.com/horizon-rust/horizon-mods/releases/download/3dskinlayers-1.0.1/3dskinlayers-1.0.1.hmod",
+                                "sha256": "badbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadb"
+                            }
+                        },
+                        {
+                            "version": "1.0.0",
+                            "api": "native-1/f00125f61f794aaa3d4e950d301f353b35b6ee3d/e59da9094f0c2fdda6c627fe9eff22dec6a906f0",
+                            "file": {
+                                "name": "3dskinlayers-1.0.0.hmod",
+                                "url": "https://github.com/horizon-rust/horizon-mods/releases/download/3dskinlayers-1.0.0/3dskinlayers-1.0.0.hmod",
+                                "sha256": "d2c8566077a50b0708bf7b66f24a819f767d5ddd7877a78ef8fde82a7b825c28"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "id": "taken_down",
+                    "kind": "native-mod",
+                    "name": "Taken Down",
+                    "versions": []
+                }
+            ],
+            "revoked": [
+                {
+                    "id": "3dskinlayers",
+                    "sha256": "badbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadbadb"
+                },
+                {
+                    "id": "taken_down"
+                }
+            ]
+        });
+        let mods = parse_horizon_mod_index(&index, &EngineId::new("horizon"));
+        assert_eq!(mods.len(), 1);
+        let m = &mods[0];
+        assert_eq!(m.id, "3dskinlayers");
+        assert_eq!(m.version, "1.0.0");
+        assert_eq!(
+            m.native_pin.as_deref(),
+            Some("f00125f61f794aaa3d4e950d301f353b35b6ee3d")
+        );
+        assert_eq!(
+            m.icon_url.as_deref(),
+            Some("https://horizon-rust.github.io/horizon-mods/icons/3dskinlayers.png?v=123")
+        );
+        assert_eq!(
+            m.download_url.as_deref(),
+            Some("https://github.com/horizon-rust/horizon-mods/releases/download/3dskinlayers-1.0.0/3dskinlayers-1.0.0.hmod")
+        );
     }
 }
