@@ -122,6 +122,8 @@ pub struct LauncherApp {
     pub relocate_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub server_motd_input: gpui::Entity<gpui_kit::base::input::InputState>,
     pub server_port_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub global_env_input: gpui::Entity<gpui_kit::base::input::InputState>,
+    pub instance_env_input: gpui::Entity<gpui_kit::base::input::InputState>,
 }
 
 impl LauncherApp {
@@ -150,6 +152,8 @@ impl LauncherApp {
         let relocate_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let server_motd_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
         let server_port_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let global_env_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
+        let instance_env_input = cx.new(|cx| gpui_kit::base::input::InputState::new(window, cx));
 
         Self {
             service,
@@ -201,6 +205,8 @@ impl LauncherApp {
             relocate_input,
             server_motd_input,
             server_port_input,
+            global_env_input,
+            instance_env_input,
         }
     }
 

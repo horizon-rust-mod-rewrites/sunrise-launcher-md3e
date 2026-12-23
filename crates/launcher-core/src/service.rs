@@ -309,11 +309,19 @@ impl LauncherService {
             .cloned()
             .unwrap_or_else(|| LocalProfile::new("Player"));
 
+        let mut launch_options = instance.launch_options.clone();
+        for (k, v) in &self.settings.env_vars {
+            launch_options
+                .env_vars
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+
         let cmd = adapter.build_client_command(
             &instance,
             &build,
             &profile,
-            &instance.launch_options,
+            &launch_options,
             world,
         )?;
         self.log(
@@ -554,7 +562,10 @@ impl LauncherService {
             .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", srv.engine))?;
 
         srv.write_config_files()?;
-        let cmd = adapter.build_server_command(&srv.server_dir, &build, srv.settings.port)?;
+        let mut cmd = adapter.build_server_command(&srv.server_dir, &build, srv.settings.port)?;
+        for (k, v) in &self.settings.env_vars {
+            cmd.env.insert(k.clone(), v.clone());
+        }
         let proc = RunningProcess::spawn(server_id, &cmd, Arc::clone(&self.console))?;
         self.active_servers.insert(server_id.to_string(), proc);
         if let Some(srv_mut) = self.servers.servers.iter_mut().find(|s| s.id == server_id) {
@@ -991,7 +1002,7 @@ mod tests {
             instance: &Instance,
             build: &GameBuild,
             _profile: &LocalProfile,
-            _options: &LaunchOptions,
+            options: &LaunchOptions,
             _world_to_join: Option<&str>,
         ) -> Result<LaunchCommand> {
             let program = build
@@ -1003,13 +1014,14 @@ mod tests {
                 args.push("--resources".into());
                 args.push(res.to_string_lossy().to_string());
             }
+            let (env, wrapper_command) = options.resolved_env_and_wrapper();
             Ok(LaunchCommand {
                 program,
                 args,
-                env: HashMap::new(),
+                env,
                 working_dir: instance.game_dir.clone(),
-                pre_launch_command: None,
-                wrapper_command: None,
+                pre_launch_command: options.pre_launch_command.clone(),
+                wrapper_command,
             })
         }
         fn build_server_command(
@@ -1171,6 +1183,68 @@ mod tests {
             PathBuf::from(&cmd.args[res_idx + 1]),
             base_res_dir
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_launch_merges_global_and_instance_env_vars() {
+        let root = std::env::temp_dir().join(format!("sunrise-env-test-{}", uuid::Uuid::new_v4()));
+        let mut inst = Instance::new("EnvTest", "Default", EngineId::new("sunrise"), &root);
+        inst.launch_options
+            .env_vars
+            .insert("RUST_LOG".into(), "trace".into());
+
+        let base_build = GameBuild {
+            id: "sunrise:1.4.1".into(),
+            engine: EngineId::new("sunrise"),
+            version: "1.4.1".into(),
+            channel: BuildChannel::Stable,
+            installed: true,
+            prepared: true,
+            extras_enabled: true,
+            binary_path: Some(root.join("sunrise-client")),
+            resources_dir: None,
+            download_url: None,
+            sha256: None,
+            commit: None,
+            published_at: None,
+        };
+
+        let mut settings = LauncherSettings::default();
+        settings.env_vars.insert("RUST_LOG".into(), "debug".into());
+        settings.env_vars.insert("RUST_BACKTRACE".into(), "1".into());
+
+        let mut engines = EngineRegistry::new();
+        engines.register(Arc::new(DummySunriseAdapter));
+        let profile = LocalProfile::new("Player");
+        let mut service = LauncherService {
+            location: DataLocation {
+                root_dir: root.clone(),
+            },
+            engines,
+            mod_providers: vec![],
+            settings,
+            profiles: ProfileStore {
+                active_profile_id: Some(profile.id.clone()),
+                profiles: vec![profile],
+            },
+            instances: InstanceStore {
+                selected_instance_id: Some(inst.id.clone()),
+                instances: vec![inst.clone()],
+            },
+            builds: BuildCatalog {
+                builds: vec![base_build],
+            },
+            servers: ServerStore::default(),
+            console: Arc::new(Mutex::new(LogBuffer::new())),
+            active_game: None,
+            active_servers: HashMap::new(),
+        };
+
+        let cmd = service.prepare_launch_command(&inst.id, None).unwrap();
+        assert_eq!(cmd.env.get("RUST_BACKTRACE").map(String::as_str), Some("1"));
+        assert_eq!(cmd.env.get("RUST_LOG").map(String::as_str), Some("trace"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

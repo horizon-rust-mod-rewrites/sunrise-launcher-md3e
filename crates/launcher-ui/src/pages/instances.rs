@@ -24,6 +24,17 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .as_ref()
         .map(|i| i.launch_options.linux_tools.clone())
         .unwrap_or_default();
+    let mut selected_env_vars: Vec<(String, String)> = selected_instance
+        .as_ref()
+        .map(|i| {
+            i.launch_options
+                .env_vars
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    selected_env_vars.sort_by(|a, b| a.0.cmp(&b.0));
     let selected_engine = selected_instance
         .as_ref()
         .map(|i| i.engine.clone())
@@ -451,7 +462,126 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 }
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .child(section_title(
+                        "inst-env-title",
+                        "Instance Environment Overrides",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(rem(0.5))
+                            .child(
+                                FilterChip::new("inst-env-rust-log-debug", "RUST_LOG=debug")
+                                    .selected(
+                                        selected_env_vars
+                                            .iter()
+                                            .any(|(k, v)| k == "RUST_LOG" && v == "debug"),
+                                    )
+                                    .on_toggle(cx.listener(|this, _, _, cx| {
+                                        if let Some(i) = this.service.instances.selected_mut() {
+                                            if i.launch_options
+                                                .env_vars
+                                                .get("RUST_LOG")
+                                                .map(String::as_str)
+                                                == Some("debug")
+                                            {
+                                                i.launch_options.env_vars.remove("RUST_LOG");
+                                            } else {
+                                                i.launch_options
+                                                    .env_vars
+                                                    .insert("RUST_LOG".into(), "debug".into());
+                                            }
+                                            let _ = this.service.save_all();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                FilterChip::new("inst-env-backtrace-1", "RUST_BACKTRACE=1")
+                                    .selected(
+                                        selected_env_vars
+                                            .iter()
+                                            .any(|(k, v)| k == "RUST_BACKTRACE" && v == "1"),
+                                    )
+                                    .on_toggle(cx.listener(|this, _, _, cx| {
+                                        if let Some(i) = this.service.instances.selected_mut() {
+                                            if i.launch_options
+                                                .env_vars
+                                                .get("RUST_BACKTRACE")
+                                                .map(String::as_str)
+                                                == Some("1")
+                                            {
+                                                i.launch_options.env_vars.remove("RUST_BACKTRACE");
+                                            } else {
+                                                i.launch_options
+                                                    .env_vars
+                                                    .insert("RUST_BACKTRACE".into(), "1".into());
+                                            }
+                                            let _ = this.service.save_all();
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rem(0.5))
+                            .child(
+                                div().w(px(320.0)).child(
+                                    TextField::new("inst-env-field", &app.instance_env_input)
+                                        .variant(TextFieldVariant::Outlined)
+                                        .placeholder("RUST_LOG = \"debug\" or $env.RUST_BACKTRACE = \"1\"..."),
+                                ),
+                            )
+                            .child(
+                                MaterialButton::new("inst-env-add-btn")
+                                    .variant(ButtonVariant::Tonal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let raw = this.instance_env_input.read(cx).value().to_string();
+                                        match launcher_core::settings::parse_env_assignments(&raw) {
+                                            Ok(entries) => {
+                                                let count = entries.len();
+                                                if let Some(i) = this.service.instances.selected_mut() {
+                                                    for (k, v) in entries {
+                                                        i.launch_options.env_vars.insert(k, v);
+                                                    }
+                                                    let _ = this.service.save_all();
+                                                    this.set_status(
+                                                        format!("Saved {count} instance env override(s)."),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.set_status("No instance selected.", cx);
+                                                }
+                                            }
+                                            Err(e) => this.set_status(format!("{e}"), cx),
+                                        }
+                                    }))
+                                    .child("Add / Set"),
+                            ),
+                    )
+                    .children(selected_env_vars.into_iter().enumerate().map(|(idx, (k, v))| {
+                        let key_to_remove = k.clone();
+                        ListItem::new(format!("inst-env-row-{idx}"), format!("{k}={v}"))
+                            .supporting("Instance override • Click to remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(i) = this.service.instances.selected_mut() {
+                                    i.launch_options.env_vars.remove(&key_to_remove);
+                                    let _ = this.service.save_all();
+                                    this.set_status(
+                                        format!("Removed instance env override {key_to_remove}."),
+                                        cx,
+                                    );
+                                }
+                            }))
+                    })),
             ),
         )
 }
