@@ -45,6 +45,14 @@ enum Commands {
         /// Skip automatic native Rust mod compilation before launching
         #[arg(long)]
         no_build_native: bool,
+        /// Extra environment variable(s) for this launch (e.g. 'RUST_LOG = "debug"' or '$env.RUST_BACKTRACE = "1"')
+        #[arg(long = "env")]
+        env: Vec<String>,
+    },
+    /// Manage global or per-instance launch environment variables
+    Env {
+        #[command(subcommand)]
+        action: EnvAction,
     },
     /// Fetch live GitHub Releases for an engine over verified HTTPS
     RefreshReleases {
@@ -227,6 +235,32 @@ enum InstanceAction {
 }
 
 #[derive(Subcommand)]
+enum EnvAction {
+    /// List configured environment variables (global by default, or for a specific instance)
+    List {
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Set an environment variable (supports KEY=VALUE, RUST_LOG = "debug", or $env.RUST_BACKTRACE = "1")
+    Set {
+        entry: String,
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Remove a configured environment variable by name
+    Remove {
+        key: String,
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Clear all configured environment variables
+    Clear {
+        #[arg(long)]
+        instance: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum WorldAction {
     List,
     Backup { world: String },
@@ -257,10 +291,27 @@ fn main() -> Result<()> {
             world,
             run,
             no_build_native,
+            env,
         } => {
             let target_id = instance
                 .or_else(|| service.selected_instance().map(|i| i.id.clone()))
                 .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+            if !env.is_empty() {
+                let mut parsed = Vec::new();
+                for item in &env {
+                    parsed.push(launcher_core::settings::parse_env_assignment(item)?);
+                }
+                if let Some(inst) = service
+                    .instances
+                    .instances
+                    .iter_mut()
+                    .find(|i| i.id == target_id)
+                {
+                    for (k, v) in parsed {
+                        inst.launch_options.env_vars.insert(k, v);
+                    }
+                }
+            }
             if run {
                 service.launch_instance_with_options(
                     &target_id,
@@ -313,6 +364,15 @@ fn main() -> Result<()> {
                 if let Some(wrapper) = cmd.wrapper_command {
                     println!("Wrapper: {wrapper}");
                 }
+                if !cmd.env.is_empty() {
+                    let mut env_pairs: Vec<(&String, &String)> = cmd.env.iter().collect();
+                    env_pairs.sort_by(|a, b| a.0.cmp(b.0));
+                    let formatted: Vec<String> = env_pairs
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    println!("Env:     {}", formatted.join(" "));
+                }
                 match service.native_mod_status(&target_id) {
                     Ok(NativeModStatus::NoNativeMods) => println!("Native:  No enabled native mods"),
                     Ok(NativeModStatus::UpToDate {
@@ -330,6 +390,96 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Env { action } => match action {
+            EnvAction::List { instance } => {
+                if let Some(inst_id) = instance {
+                    let inst = service
+                        .instances
+                        .instances
+                        .iter()
+                        .find(|i| i.id == inst_id)
+                        .ok_or_else(|| anyhow::anyhow!("Instance not found: {inst_id}"))?;
+                    let mut pairs: Vec<(&String, &String)> =
+                        inst.launch_options.env_vars.iter().collect();
+                    pairs.sort_by(|a, b| a.0.cmp(b.0));
+                    if pairs.is_empty() {
+                        println!("No instance environment overrides configured for '{inst_id}'.");
+                    } else {
+                        for (k, v) in pairs {
+                            println!("{k}={v}");
+                        }
+                    }
+                } else if service.settings.env_vars.is_empty() {
+                    println!("No global environment variables configured.");
+                } else {
+                    for (k, v) in &service.settings.env_vars {
+                        println!("{k}={v}");
+                    }
+                }
+            }
+            EnvAction::Set { entry, instance } => {
+                let (k, v) = launcher_core::settings::parse_env_assignment(&entry)?;
+                if let Some(inst_id) = instance {
+                    let inst = service
+                        .instances
+                        .instances
+                        .iter_mut()
+                        .find(|i| i.id == inst_id)
+                        .ok_or_else(|| anyhow::anyhow!("Instance not found: {inst_id}"))?;
+                    inst.launch_options.env_vars.insert(k.clone(), v.clone());
+                    service.save_all()?;
+                    println!("Set instance env override for '{inst_id}': {k}={v}");
+                } else {
+                    service.settings.env_vars.insert(k.clone(), v.clone());
+                    service.save_all()?;
+                    println!("Set global env: {k}={v}");
+                }
+            }
+            EnvAction::Remove { key, instance } => {
+                let clean_key = key
+                    .trim()
+                    .strip_prefix("$env.")
+                    .or_else(|| key.trim().strip_prefix("$env:"))
+                    .unwrap_or(key.trim())
+                    .to_string();
+                if let Some(inst_id) = instance {
+                    let inst = service
+                        .instances
+                        .instances
+                        .iter_mut()
+                        .find(|i| i.id == inst_id)
+                        .ok_or_else(|| anyhow::anyhow!("Instance not found: {inst_id}"))?;
+                    if inst.launch_options.env_vars.remove(&clean_key).is_some() {
+                        service.save_all()?;
+                        println!("Removed instance env override '{clean_key}' from '{inst_id}'.");
+                    } else {
+                        println!("Environment variable '{clean_key}' not set on '{inst_id}'.");
+                    }
+                } else if service.settings.env_vars.remove(&clean_key).is_some() {
+                    service.save_all()?;
+                    println!("Removed global env '{clean_key}'.");
+                } else {
+                    println!("Global environment variable '{clean_key}' is not set.");
+                }
+            }
+            EnvAction::Clear { instance } => {
+                if let Some(inst_id) = instance {
+                    let inst = service
+                        .instances
+                        .instances
+                        .iter_mut()
+                        .find(|i| i.id == inst_id)
+                        .ok_or_else(|| anyhow::anyhow!("Instance not found: {inst_id}"))?;
+                    inst.launch_options.env_vars.clear();
+                    service.save_all()?;
+                    println!("Cleared instance env overrides for '{inst_id}'.");
+                } else {
+                    service.settings.env_vars.clear();
+                    service.save_all()?;
+                    println!("Cleared all global environment variables.");
+                }
+            }
+        },
         Commands::RefreshReleases { engine } => {
             let count = service.refresh_engine_releases(&EngineId::new(engine))?;
             service.save_all()?;

@@ -11,6 +11,7 @@ use launcher_core::storage::{StorageReport, format_bytes};
 pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElement {
     let theme_cfg = app.service.settings.theme.clone();
     let current_lang = app.service.settings.language.clone();
+    let global_env_vars = app.service.settings.env_vars.clone();
     let report = &app.cached_storage_report;
 
     div()
@@ -362,6 +363,203 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                 this.service.settings.minecraft_install_dir = Some(root.clone());
                                 let _ = this.service.save_all();
                                 this.set_status(format!("Selected {source_label}: {}", root.display()), cx);
+                            }))
+                    })),
+            ),
+        )
+        .child(
+            MaterialCard::new("env-vars-card", CardVariant::Outlined).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(0.75))
+                    .p(rem(1.0))
+                    .child(section_title("set-env-title", "Launch Environment Variables"))
+                    .child(supporting_info(
+                        "set-env-desc",
+                        "Applied to all launched game clients and dedicated servers. Accepts KEY=VALUE, RUST_LOG = \"debug\", or Nushell $env.RUST_BACKTRACE = \"1\".",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(rem(0.5))
+                            .child(
+                                FilterChip::new("env-preset-rust-log-debug", "RUST_LOG=debug")
+                                    .selected(
+                                        global_env_vars.get("RUST_LOG").map(String::as_str)
+                                            == Some("debug"),
+                                    )
+                                    .on_toggle(cx.listener(|this, _, _, cx| {
+                                        if this
+                                            .service
+                                            .settings
+                                            .env_vars
+                                            .get("RUST_LOG")
+                                            .map(String::as_str)
+                                            == Some("debug")
+                                        {
+                                            this.service.settings.env_vars.remove("RUST_LOG");
+                                            this.set_status("Removed RUST_LOG.", cx);
+                                        } else {
+                                            this.service
+                                                .settings
+                                                .env_vars
+                                                .insert("RUST_LOG".into(), "debug".into());
+                                            this.set_status("Set RUST_LOG=debug.", cx);
+                                        }
+                                        let _ = this.service.save_all();
+                                    })),
+                            )
+                            .child(
+                                FilterChip::new("env-preset-rust-log-trace", "RUST_LOG=trace")
+                                    .selected(
+                                        global_env_vars.get("RUST_LOG").map(String::as_str)
+                                            == Some("trace"),
+                                    )
+                                    .on_toggle(cx.listener(|this, _, _, cx| {
+                                        if this
+                                            .service
+                                            .settings
+                                            .env_vars
+                                            .get("RUST_LOG")
+                                            .map(String::as_str)
+                                            == Some("trace")
+                                        {
+                                            this.service.settings.env_vars.remove("RUST_LOG");
+                                            this.set_status("Removed RUST_LOG.", cx);
+                                        } else {
+                                            this.service
+                                                .settings
+                                                .env_vars
+                                                .insert("RUST_LOG".into(), "trace".into());
+                                            this.set_status("Set RUST_LOG=trace.", cx);
+                                        }
+                                        let _ = this.service.save_all();
+                                    })),
+                            )
+                            .child(
+                                FilterChip::new("env-preset-backtrace-1", "RUST_BACKTRACE=1")
+                                    .selected(
+                                        global_env_vars.get("RUST_BACKTRACE").map(String::as_str)
+                                            == Some("1"),
+                                    )
+                                    .on_toggle(cx.listener(|this, _, _, cx| {
+                                        if this
+                                            .service
+                                            .settings
+                                            .env_vars
+                                            .get("RUST_BACKTRACE")
+                                            .map(String::as_str)
+                                            == Some("1")
+                                        {
+                                            this.service.settings.env_vars.remove("RUST_BACKTRACE");
+                                            this.set_status("Removed RUST_BACKTRACE.", cx);
+                                        } else {
+                                            this.service
+                                                .settings
+                                                .env_vars
+                                                .insert("RUST_BACKTRACE".into(), "1".into());
+                                            this.set_status("Set RUST_BACKTRACE=1.", cx);
+                                        }
+                                        let _ = this.service.save_all();
+                                    })),
+                            )
+                            .child(
+                                FilterChip::new("env-preset-backtrace-full", "RUST_BACKTRACE=full")
+                                    .selected(
+                                        global_env_vars.get("RUST_BACKTRACE").map(String::as_str)
+                                            == Some("full"),
+                                    )
+                                    .on_toggle(cx.listener(|this, _, _, cx| {
+                                        if this
+                                            .service
+                                            .settings
+                                            .env_vars
+                                            .get("RUST_BACKTRACE")
+                                            .map(String::as_str)
+                                            == Some("full")
+                                        {
+                                            this.service.settings.env_vars.remove("RUST_BACKTRACE");
+                                            this.set_status("Removed RUST_BACKTRACE.", cx);
+                                        } else {
+                                            this.service
+                                                .settings
+                                                .env_vars
+                                                .insert("RUST_BACKTRACE".into(), "full".into());
+                                            this.set_status("Set RUST_BACKTRACE=full.", cx);
+                                        }
+                                        let _ = this.service.save_all();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rem(0.5))
+                            .child(
+                                div().w(px(340.0)).child(
+                                    TextField::new("global-env-field", &app.global_env_input)
+                                        .variant(TextFieldVariant::Outlined)
+                                        .placeholder("RUST_LOG = \"debug\" or $env.RUST_BACKTRACE = \"1\"..."),
+                                ),
+                            )
+                            .child(
+                                MaterialButton::new("global-env-add-btn")
+                                    .variant(ButtonVariant::Filled)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let raw = this.global_env_input.read(cx).value().to_string();
+                                        match launcher_core::settings::parse_env_assignments(&raw) {
+                                            Ok(entries) => {
+                                                let count = entries.len();
+                                                for (k, v) in entries {
+                                                    this.service.settings.env_vars.insert(k, v);
+                                                }
+                                                let _ = this.service.save_all();
+                                                this.set_status(
+                                                    format!("Saved {count} environment variable(s)."),
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => this.set_status(format!("{e}"), cx),
+                                        }
+                                    }))
+                                    .child("Add / Set"),
+                            )
+                            .when(!global_env_vars.is_empty(), |el| {
+                                el.child(
+                                    MaterialButton::new("global-env-clear-btn")
+                                        .variant(ButtonVariant::Outlined)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.service.settings.env_vars.clear();
+                                            let _ = this.service.save_all();
+                                            this.set_status("Cleared all global environment variables.", cx);
+                                        }))
+                                        .child("Clear All"),
+                                )
+                            }),
+                    )
+                    .when(global_env_vars.is_empty(), |el| {
+                        el.child(supporting_info(
+                            "set-env-empty",
+                            "No global environment variables configured.",
+                        ))
+                    })
+                    .children(global_env_vars.iter().enumerate().map(|(idx, (k, v))| {
+                        let key_to_remove = k.clone();
+                        ListItem::new(format!("global-env-row-{idx}"), format!("{k}={v}"))
+                            .supporting("Click to remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.service.settings.env_vars.remove(&key_to_remove);
+                                let _ = this.service.save_all();
+                                this.set_status(
+                                    format!("Removed environment variable {key_to_remove}."),
+                                    cx,
+                                );
                             }))
                     })),
             ),
