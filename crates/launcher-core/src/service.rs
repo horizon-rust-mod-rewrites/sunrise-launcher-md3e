@@ -176,7 +176,11 @@ impl LauncherService {
             .join(&safe_version);
         let archive_path = build_dir.join(filename);
 
-        let sha256 = download_verified_file(url, &archive_path, build.sha256.as_deref(), None)?;
+        let expected_sha = build
+            .sha256
+            .clone()
+            .or_else(|| crate::net::resolve_github_release_sha256(url));
+        let sha256 = download_verified_file(url, &archive_path, expected_sha.as_deref(), None)?;
         let bin_path = extract_build_archive(&archive_path, &build_dir.join("extracted"), &build.engine)?;
         if let Some(entry) = self.builds.builds.iter_mut().find(|b| b.id == build_id) {
             entry.installed = true;
@@ -212,18 +216,26 @@ impl LauncherService {
             return Ok(existing.id);
         }
 
-        // Fetch live GitHub Releases so we have the real platform asset URL + SHA-256 digest
+        // Fetch live GitHub Releases / Horizon dist so we have the real platform asset URL + SHA-256 digest
         let refresh_err = self.refresh_engine_releases(&instance.engine).err();
 
-        // Pick a release with a real downloadable archive (preferring instance channel, falling back to any available)
-        let candidate = self
-            .builds
-            .builds
-            .iter()
-            .find(|b| {
-                b.engine == instance.engine
-                    && b.channel == instance.channel
-                    && b.download_url.as_deref().is_some_and(is_real_archive_url)
+        // Prefer the instance's pinned version if downloadable, then channel latest, then any downloadable build.
+        let candidate = instance
+            .pinned_version
+            .as_deref()
+            .and_then(|pin| {
+                self.builds.builds.iter().find(|b| {
+                    b.engine == instance.engine
+                        && b.version == pin
+                        && b.download_url.as_deref().is_some_and(is_real_archive_url)
+                })
+            })
+            .or_else(|| {
+                self.builds.builds.iter().find(|b| {
+                    b.engine == instance.engine
+                        && b.channel == instance.channel
+                        && b.download_url.as_deref().is_some_and(is_real_archive_url)
+                })
             })
             .or_else(|| {
                 self.builds.builds.iter().find(|b| {
@@ -251,10 +263,70 @@ impl LauncherService {
         Ok(candidate.id)
     }
 
+    fn resolve_build_resources_dir(
+        &self,
+        engine: &EngineId,
+        build: &GameBuild,
+        run_check_cli: bool,
+    ) -> Option<PathBuf> {
+        if let Some(dir) = build.resources_dir.as_ref().filter(|d| d.is_dir()) {
+            return Some(dir.clone());
+        }
+        let base_binary = build.binary_path.as_deref();
+        let default_prep = crate::mc_install::prepared_resources_dir(
+            &self.location.root_dir,
+            engine,
+            &build.version,
+        );
+        let prep_ready = if run_check_cli {
+            crate::mc_install::check_prepared_resources(base_binary, &default_prep)
+        } else {
+            default_prep.is_dir()
+                && [
+                    "horizon-resources.json",
+                    "horizon-data.bin",
+                    "sunrise-resources.json",
+                    "sunrise-data.bin",
+                ]
+                .iter()
+                .any(|marker| default_prep.join(marker).is_file())
+        };
+        if prep_ready {
+            return Some(default_prep);
+        }
+        if let Some(parent) = base_binary.and_then(|p| p.parent()) {
+            let sibling_res = parent.join("resources");
+            if sibling_res.is_dir() {
+                return Some(sibling_res);
+            }
+            if let Some(horizon_res) = crate::mc_install::find_horizon_local_resources(parent) {
+                return Some(horizon_res);
+            }
+        }
+        None
+    }
+
+    /// Fast, non-spawning check for whether `build` has prepared resources available on disk.
+    pub fn has_prepared_resources(&self, build: &GameBuild) -> bool {
+        build.prepared
+            || self
+                .resolve_build_resources_dir(&build.engine, build, false)
+                .is_some()
+    }
+
     pub fn prepare_launch_command(
         &mut self,
         instance_id: &str,
         world: Option<&str>,
+    ) -> Result<LaunchCommand> {
+        self.prepare_launch_command_with_env(instance_id, world, &[])
+    }
+
+    pub fn prepare_launch_command_with_env(
+        &mut self,
+        instance_id: &str,
+        world: Option<&str>,
+        extra_env: &[(String, String)],
     ) -> Result<LaunchCommand> {
         let instance = self
             .instances
@@ -270,26 +342,8 @@ impl LauncherService {
         let mut build = self
             .resolve_build_for_instance(&instance)
             .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", instance.engine))?;
-        let base_binary = build.binary_path.clone();
         if build.resources_dir.as_ref().is_none_or(|d| !d.is_dir()) {
-            let default_prep = crate::mc_install::prepared_resources_dir(
-                &self.location.root_dir,
-                &instance.engine,
-                &build.version,
-            );
-            if crate::mc_install::check_prepared_resources(
-                base_binary.as_deref(),
-                &default_prep,
-            ) {
-                build.resources_dir = Some(default_prep);
-            } else if let Some(parent) = base_binary.as_deref().and_then(|p| p.parent()) {
-                let sibling_res = parent.join("resources");
-                if sibling_res.is_dir() {
-                    build.resources_dir = Some(sibling_res);
-                } else if let Some(horizon_res) = crate::mc_install::find_horizon_local_resources(parent) {
-                    build.resources_dir = Some(horizon_res);
-                }
-            }
+            build.resources_dir = self.resolve_build_resources_dir(&instance.engine, &build, true);
         }
         if let Some(native_bin) = crate::native_mods::resolve_native_binary_if_ready(
             &self.location.root_dir,
@@ -315,6 +369,9 @@ impl LauncherService {
                 .env_vars
                 .entry(k.clone())
                 .or_insert_with(|| v.clone());
+        }
+        for (k, v) in extra_env {
+            launch_options.env_vars.insert(k.clone(), v.clone());
         }
 
         let cmd = adapter.build_client_command(
@@ -433,6 +490,17 @@ impl LauncherService {
         world: Option<&str>,
         build_native_if_needed: bool,
     ) -> Result<()> {
+        self.launch_instance_with_env(instance_id, world, build_native_if_needed, &[])
+    }
+
+    /// Launches an instance with transient environment overrides that are not persisted to disk.
+    pub fn launch_instance_with_env(
+        &mut self,
+        instance_id: &str,
+        world: Option<&str>,
+        build_native_if_needed: bool,
+        extra_env: &[(String, String)],
+    ) -> Result<()> {
         let _ = self.ensure_instance_build_installed(instance_id)?;
         if build_native_if_needed
             && matches!(
@@ -447,7 +515,7 @@ impl LauncherService {
                 |_| {},
             )?;
         }
-        let cmd = self.prepare_launch_command(instance_id, world)?;
+        let cmd = self.prepare_launch_command_with_env(instance_id, world, extra_env)?;
         let proc = RunningProcess::spawn(instance_id, &cmd, Arc::clone(&self.console))?;
         self.active_game = Some(proc);
         Ok(())
@@ -555,13 +623,44 @@ impl LauncherService {
             .engines
             .get(&srv.engine)
             .ok_or_else(|| anyhow::anyhow!("Engine adapter not registered: {}", srv.engine))?;
-        let build = self
+        let preferred_channel = if srv.engine.as_str() == "horizon" {
+            BuildChannel::Nightly
+        } else {
+            BuildChannel::Stable
+        };
+        let mut build = self
             .builds
-            .latest_for(&srv.engine, BuildChannel::Stable)
+            .builds
+            .iter()
+            .find(|b| {
+                b.engine == srv.engine
+                    && b.channel == preferred_channel
+                    && b.installed
+                    && b.binary_path.as_ref().is_some_and(|p| p.is_file())
+            })
+            .or_else(|| {
+                self.builds.builds.iter().find(|b| {
+                    b.engine == srv.engine
+                        && b.installed
+                        && b.binary_path.as_ref().is_some_and(|p| p.is_file())
+                })
+            })
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("No build available for engine {}", srv.engine))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No installed build found for engine '{}'. Download or import a build first.",
+                    srv.engine
+                )
+            })?;
 
-        srv.write_config_files()?;
+        if build.resources_dir.as_ref().is_none_or(|d| !d.is_dir()) {
+            build.resources_dir = self.resolve_build_resources_dir(&srv.engine, &build, true);
+        }
+
+        srv.write_config_files_with_engine(
+            build.binary_path.as_deref(),
+            build.resources_dir.as_deref(),
+        )?;
         let mut cmd = adapter.build_server_command(&srv.server_dir, &build, srv.settings.port)?;
         for (k, v) in &self.settings.env_vars {
             cmd.env.insert(k.clone(), v.clone());
@@ -655,11 +754,21 @@ impl LauncherService {
             .map(|p| p.username.clone())
             .collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut secrets: Vec<&str> = Vec::new();
+        if let Some(tok) = self
+            .settings
+            .github_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            secrets.push(tok);
+        }
         let scrubbed = self
             .console
             .lock()
             .map_err(|_| anyhow::anyhow!("Console lock poisoned"))?
-            .export_scrubbed(&refs);
+            .export_scrubbed_with_secrets(&refs, &secrets);
         Ok(scrubbed)
     }
 
@@ -836,6 +945,88 @@ impl LauncherService {
             .unwrap_or_default()
     }
 
+    /// Relocates the launcher data folder to `new_root` and rewrites stored absolute paths
+    /// pointing inside the old root before persisting all store JSON files.
+    pub fn relocate_data_folder(&mut self, new_root: &std::path::Path) -> Result<()> {
+        let old_root = self.location.root_dir.clone();
+        self.location.relocate_to(new_root)?;
+        let new_root = self.location.root_dir.clone();
+
+        let rewrite = |path: &mut PathBuf| {
+            if let Ok(rel) = path.strip_prefix(&old_root) {
+                *path = new_root.join(rel);
+            }
+        };
+        for inst in &mut self.instances.instances {
+            rewrite(&mut inst.game_dir);
+        }
+        for srv in &mut self.servers.servers {
+            rewrite(&mut srv.server_dir);
+        }
+        for build in &mut self.builds.builds {
+            if let Some(bin) = &mut build.binary_path {
+                rewrite(bin);
+            }
+            if let Some(res) = &mut build.resources_dir {
+                rewrite(res);
+            }
+        }
+        for profile in &mut self.profiles.profiles {
+            if let Some(skin) = &mut profile.active_skin {
+                rewrite(skin);
+            }
+        }
+        self.save_all()?;
+        self.log(
+            LogLevel::Info,
+            "storage",
+            format!(
+                "Relocated data folder from {} to {}",
+                old_root.display(),
+                new_root.display()
+            ),
+        );
+        Ok(())
+    }
+
+    /// Duplicates an instance's metadata (`channel`, `pinned_version`, `launch_options`, icons)
+    /// and game folder contents (skipping symlinks, `logs`, `cache`, and `backups`).
+    pub fn instance_duplicate(&mut self, id: &str) -> Result<Instance> {
+        let src = self
+            .instances
+            .instances
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Instance not found: {id}"))?;
+        let mut dup = Instance::new(
+            format!("{} (Copy)", src.name),
+            src.group.clone(),
+            src.engine.clone(),
+            &self.location.root_dir,
+        );
+        dup.channel = src.channel;
+        dup.pinned_version = src.pinned_version.clone();
+        dup.icon_color_hex = src.icon_color_hex.clone();
+        dup.icon_symbol = src.icon_symbol.clone();
+        dup.launch_options = src.launch_options.clone();
+
+        std::fs::create_dir_all(&dup.game_dir)?;
+        if src.game_dir.is_dir() {
+            copy_instance_dir_filtered(&src.game_dir, &dup.game_dir)?;
+        }
+
+        self.instances.selected_instance_id = Some(dup.id.clone());
+        self.instances.instances.push(dup.clone());
+        self.save_all()?;
+        self.log(
+            LogLevel::Info,
+            "instances",
+            format!("Duplicated '{}' -> '{}'", src.name, dup.name),
+        );
+        Ok(dup)
+    }
+
     pub fn instance_delete(&mut self, id: &str) -> Result<()> {
         if self.instances.instances.len() <= 1 {
             anyhow::bail!("Cannot delete the last remaining instance");
@@ -919,6 +1110,18 @@ impl LauncherService {
     }
 
     pub fn create_server(&mut self, name: impl Into<String>, engine: EngineId) -> Result<ManagedServer> {
+        if self.engines.get(&engine).is_none() {
+            let known: Vec<String> = self
+                .engines
+                .list()
+                .iter()
+                .map(|e| e.id().to_string())
+                .collect();
+            anyhow::bail!(
+                "Unknown engine '{engine}'. Registered engines: {}",
+                known.join(", ")
+            );
+        }
         let srv = ManagedServer::new(name, engine, &self.location.root_dir);
         std::fs::create_dir_all(&srv.server_dir)?;
         self.servers.servers.push(srv.clone());
@@ -933,6 +1136,30 @@ impl LauncherService {
     pub fn data_root(&self) -> PathBuf {
         self.location.root_dir.clone()
     }
+}
+
+fn copy_instance_dir_filtered(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), "logs" | "cache" | "backups") {
+            continue;
+        }
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let out = dst.join(&name);
+        if meta.is_dir() {
+            copy_instance_dir_filtered(&p, &out)?;
+        } else if meta.is_file() {
+            std::fs::copy(&p, &out)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1103,6 +1330,7 @@ mod tests {
             route: "prebuilt-api".into(),
             target: "client".into(),
             mixins: "e".repeat(40),
+            horizon: None,
             libraries: vec![LibraryRecord {
                 file: "libdemo.so".into(),
                 sha256: verified.libraries[0].sha256.clone(),
@@ -1246,6 +1474,228 @@ mod tests {
         assert_eq!(cmd.env.get("RUST_BACKTRACE").map(String::as_str), Some("1"));
         assert_eq!(cmd.env.get("RUST_LOG").map(String::as_str), Some("trace"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relocate_data_folder_rewrites_and_persists_paths() {
+        let old_root = std::env::temp_dir().join(format!("sunrise-reloc-old-{}", uuid::Uuid::new_v4()));
+        let new_root = std::env::temp_dir().join(format!("sunrise-reloc-new-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&old_root).unwrap();
+
+        let mut inst = Instance::new("Main", "Default", EngineId::new("sunrise"), &old_root);
+        std::fs::create_dir_all(&inst.game_dir).unwrap();
+        let skin = old_root.join("skins/p1.png");
+        std::fs::create_dir_all(skin.parent().unwrap()).unwrap();
+        std::fs::write(&skin, b"png").unwrap();
+
+        let mut profile = LocalProfile::new("Player");
+        profile.active_skin = Some(skin.clone());
+
+        let srv = crate::servers::ManagedServer::new("Srv", EngineId::new("sunrise"), &old_root);
+        std::fs::create_dir_all(&srv.server_dir).unwrap();
+        let build = GameBuild {
+            id: "sunrise:v1".into(),
+            engine: EngineId::new("sunrise"),
+            version: "v1".into(),
+            channel: BuildChannel::Stable,
+            installed: true,
+            prepared: true,
+            extras_enabled: true,
+            binary_path: Some(old_root.join("builds/sunrise/v1/sunrise-client")),
+            resources_dir: Some(old_root.join("resources/sunrise/v1")),
+            download_url: None,
+            sha256: None,
+            commit: None,
+            published_at: None,
+        };
+        std::fs::create_dir_all(build.resources_dir.as_ref().unwrap()).unwrap();
+        std::fs::create_dir_all(build.binary_path.as_ref().unwrap().parent().unwrap()).unwrap();
+        std::fs::write(build.binary_path.as_ref().unwrap(), b"bin").unwrap();
+        inst.pinned_version = Some("v1".into());
+
+        let mut service = LauncherService {
+            location: DataLocation {
+                root_dir: old_root.clone(),
+            },
+            engines: EngineRegistry::new(),
+            mod_providers: vec![],
+            settings: LauncherSettings::default(),
+            profiles: ProfileStore {
+                active_profile_id: Some(profile.id.clone()),
+                profiles: vec![profile],
+            },
+            instances: InstanceStore {
+                selected_instance_id: Some(inst.id.clone()),
+                instances: vec![inst],
+            },
+            builds: BuildCatalog {
+                builds: vec![build],
+            },
+            servers: ServerStore { servers: vec![srv] },
+            console: Arc::new(Mutex::new(LogBuffer::new())),
+            active_game: None,
+            active_servers: HashMap::new(),
+        };
+
+        service.relocate_data_folder(&new_root).unwrap();
+        let expected_root = service.location.root_dir.clone();
+        assert!(service.instances.instances[0].game_dir.starts_with(&expected_root));
+        assert!(service.servers.servers[0].server_dir.starts_with(&expected_root));
+        assert!(service.builds.builds[0].binary_path.as_ref().unwrap().starts_with(&expected_root));
+        assert!(service.builds.builds[0].resources_dir.as_ref().unwrap().starts_with(&expected_root));
+        assert!(service.profiles.profiles[0].active_skin.as_ref().unwrap().starts_with(&expected_root));
+
+        let persisted: InstanceStore =
+            serde_json::from_slice(&std::fs::read(expected_root.join("instances.json")).unwrap()).unwrap();
+        assert!(persisted.instances[0].game_dir.starts_with(&expected_root));
+
+        let _ = std::fs::remove_dir_all(&old_root);
+        let _ = std::fs::remove_dir_all(&new_root);
+    }
+
+    #[test]
+    fn instance_duplicate_copies_config_and_files_skipping_logs_and_cache() {
+        let root = std::env::temp_dir().join(format!("sunrise-dup-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut src = Instance::new("Orig", "Grp", EngineId::new("horizon"), &root);
+        src.pinned_version = Some("nightly-2026-12-20-c666da0".into());
+        src.launch_options.env_vars.insert("FOO".into(), "BAR".into());
+        src.launch_options.linux_tools.mangohud = true;
+        std::fs::create_dir_all(src.game_dir.join("logs")).unwrap();
+        std::fs::create_dir_all(src.game_dir.join("cache")).unwrap();
+        std::fs::create_dir_all(src.game_dir.join("saves/w1")).unwrap();
+        std::fs::write(src.game_dir.join("options.txt"), b"fov:100").unwrap();
+        std::fs::write(src.game_dir.join("saves/w1/level.dat"), b"world").unwrap();
+        std::fs::write(src.game_dir.join("logs/latest.log"), b"log").unwrap();
+        std::fs::write(src.game_dir.join("cache/tmp.bin"), b"cache").unwrap();
+
+        let mut service = LauncherService {
+            location: DataLocation {
+                root_dir: root.clone(),
+            },
+            engines: EngineRegistry::new(),
+            mod_providers: vec![],
+            settings: LauncherSettings::default(),
+            profiles: ProfileStore {
+                active_profile_id: None,
+                profiles: vec![],
+            },
+            instances: InstanceStore {
+                selected_instance_id: Some(src.id.clone()),
+                instances: vec![src.clone()],
+            },
+            builds: BuildCatalog::default(),
+            servers: ServerStore::default(),
+            console: Arc::new(Mutex::new(LogBuffer::new())),
+            active_game: None,
+            active_servers: HashMap::new(),
+        };
+
+        let dup = service.instance_duplicate(&src.id).unwrap();
+        assert_eq!(dup.channel, BuildChannel::Nightly);
+        assert_eq!(dup.pinned_version, src.pinned_version);
+        assert_eq!(dup.launch_options.env_vars.get("FOO").map(String::as_str), Some("BAR"));
+        assert!(dup.launch_options.linux_tools.mangohud);
+        assert_eq!(std::fs::read(dup.game_dir.join("options.txt")).unwrap(), b"fov:100");
+        assert_eq!(std::fs::read(dup.game_dir.join("saves/w1/level.dat")).unwrap(), b"world");
+        assert!(!dup.game_dir.join("logs").exists());
+        assert!(!dup.game_dir.join("cache").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_launch_command_with_env_does_not_mutate_saved_env_vars() {
+        let root = std::env::temp_dir().join(format!("sunrise-env-once-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("bin/sunrise-client");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"exe").unwrap();
+        let mut inst = Instance::new("Play", "Default", EngineId::new("sunrise"), &root);
+        inst.launch_options.env_vars.insert("SAVED".into(), "yes".into());
+        let build = GameBuild {
+            id: "sunrise:v1".into(),
+            engine: EngineId::new("sunrise"),
+            version: "v1".into(),
+            channel: BuildChannel::Stable,
+            installed: true,
+            prepared: false,
+            extras_enabled: true,
+            binary_path: Some(bin),
+            resources_dir: None,
+            download_url: None,
+            sha256: None,
+            commit: None,
+            published_at: None,
+        };
+        let mut engines = EngineRegistry::new();
+        engines.register(Arc::new(DummySunriseAdapter));
+        let profile = LocalProfile::new("Player");
+        let mut service = LauncherService {
+            location: DataLocation {
+                root_dir: root.clone(),
+            },
+            engines,
+            mod_providers: vec![],
+            settings: LauncherSettings::default(),
+            profiles: ProfileStore {
+                active_profile_id: Some(profile.id.clone()),
+                profiles: vec![profile],
+            },
+            instances: InstanceStore {
+                selected_instance_id: Some(inst.id.clone()),
+                instances: vec![inst.clone()],
+            },
+            builds: BuildCatalog {
+                builds: vec![build],
+            },
+            servers: ServerStore::default(),
+            console: Arc::new(Mutex::new(LogBuffer::new())),
+            active_game: None,
+            active_servers: HashMap::new(),
+        };
+
+        let extra = vec![("ONCE".to_string(), "1".to_string())];
+        let cmd = service
+            .prepare_launch_command_with_env(&inst.id, None, &extra)
+            .unwrap();
+        assert_eq!(cmd.env.get("SAVED").map(String::as_str), Some("yes"));
+        assert_eq!(cmd.env.get("ONCE").map(String::as_str), Some("1"));
+        assert!(!service.instances.instances[0].launch_options.env_vars.contains_key("ONCE"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_server_rejects_unknown_engine() {
+        let root = std::env::temp_dir().join(format!("sunrise-srv-unk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut service = LauncherService {
+            location: DataLocation {
+                root_dir: root.clone(),
+            },
+            engines: EngineRegistry::new(),
+            mod_providers: vec![],
+            settings: LauncherSettings::default(),
+            profiles: ProfileStore {
+                active_profile_id: None,
+                profiles: vec![],
+            },
+            instances: InstanceStore {
+                selected_instance_id: None,
+                instances: vec![],
+            },
+            builds: BuildCatalog::default(),
+            servers: ServerStore::default(),
+            console: Arc::new(Mutex::new(LogBuffer::new())),
+            active_game: None,
+            active_servers: HashMap::new(),
+        };
+        let err = service
+            .create_server("Bad", EngineId::new("bogus"))
+            .unwrap_err();
+        assert!(err.to_string().contains("Unknown engine"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

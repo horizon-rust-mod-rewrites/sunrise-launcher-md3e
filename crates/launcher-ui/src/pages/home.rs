@@ -40,7 +40,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
         .unwrap_or_else(|| "No build resolved".into());
     let resources_prepared = active_build
         .as_ref()
-        .is_some_and(|b| b.prepared || b.resources_dir.as_ref().is_some_and(|d| d.is_dir()));
+        .is_some_and(|b| app.service.has_prepared_resources(b));
     let mc_install_label = app
         .detected_mc_installs
         .first()

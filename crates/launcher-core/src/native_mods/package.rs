@@ -46,6 +46,8 @@ pub struct NativeSection {
     pub mixins: Option<String>,
     pub has_mixins: bool,
     pub has_modules: bool,
+    #[serde(default)]
+    pub has_bridges: bool,
     pub has_loops: bool,
     pub has_state: bool,
 }
@@ -271,10 +273,15 @@ pub fn parse_manifest_toml(
             .map(str::trim)
             .unwrap_or("")
             .to_string();
+        let default_game = if manifest_filename == HORIZON_MANIFEST {
+            "26.4.1"
+        } else {
+            "26.3"
+        };
         let game = native
             .get("game")
             .and_then(toml::Value::as_str)
-            .unwrap_or("26.3")
+            .unwrap_or(default_game)
             .trim()
             .to_string();
         let mixins = native
@@ -285,6 +292,7 @@ pub fn parse_manifest_toml(
             .map(str::to_string);
         let has_mixins = has_nonempty_array(native, &["mixin", "mixins"]);
         let has_modules = has_nonempty_array(native, &["module", "modules"]);
+        let has_bridges = has_nonempty_array(native, &["bridge", "bridges"]);
         let has_loops = has_nonempty_array(native, &["loop", "loops"]);
         let has_state = has_nonempty_array(native, &["state"]);
         Some(NativeSection {
@@ -293,6 +301,7 @@ pub fn parse_manifest_toml(
             mixins,
             has_mixins,
             has_modules,
+            has_bridges,
             has_loops,
             has_state,
         })
@@ -313,7 +322,7 @@ pub fn parse_manifest_toml(
             .filter(|s| !s.is_empty()),
         uses_mixins: native_section
             .as_ref()
-            .is_some_and(|n| n.has_mixins || n.has_modules),
+            .is_some_and(|n| n.has_mixins || n.has_modules || n.has_bridges || n.has_loops),
         side,
     };
 
@@ -766,6 +775,7 @@ mod tests {
                     mixins: None,
                     has_mixins: false,
                     has_modules: false,
+                    has_bridges: false,
                     has_loops: false,
                     has_state: false,
                 },

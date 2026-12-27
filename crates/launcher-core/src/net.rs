@@ -34,6 +34,8 @@ pub struct DownloadedBuild {
     pub binary_path: PathBuf,
     pub sha256: String,
     pub download_url: String,
+    pub commit: Option<String>,
+    pub published_at: Option<DateTime<Utc>>,
 }
 
 fn safe_http_agent(read_timeout_secs: u64) -> ureq::Agent {
@@ -496,6 +498,14 @@ fn parse_horizon_dist_releases(envelope_bytes: &[u8], engine: &EngineId) -> Resu
         .map(String::as_str)
         .unwrap_or("https://dl.playhorizon.dev/{tag}/{file}");
 
+    let sdk_commits: Vec<String> = dist
+        .tags
+        .iter()
+        .filter_map(|t| t.tag.strip_prefix("sdk-"))
+        .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
     let mut builds = Vec::new();
     for entry in dist.tags {
         if is_non_game_release_tag(&entry.tag) {
@@ -540,6 +550,19 @@ fn parse_horizon_dist_releases(envelope_bytes: &[u8], engine: &EngineId) -> Resu
             .and_then(|d| d.strip_prefix("sha256:"))
             .map(str::to_string);
 
+        let full_commit = extract_tag_short_commit(&entry.tag).and_then(|short| {
+            if short.len() == 40 {
+                return Some(short);
+            }
+            let mut matches = sdk_commits.iter().filter(|c| c.starts_with(&short));
+            let first = matches.next()?.clone();
+            if matches.next().is_some() {
+                None
+            } else {
+                Some(first)
+            }
+        });
+
         builds.push(GameBuild {
             id: format!("{}:{}", engine.as_str(), entry.tag),
             engine: engine.clone(),
@@ -552,7 +575,7 @@ fn parse_horizon_dist_releases(envelope_bytes: &[u8], engine: &EngineId) -> Resu
             resources_dir: None,
             download_url: Some(asset.browser_download_url.clone()),
             sha256,
-            commit: extract_tag_short_commit(&entry.tag),
+            commit: full_commit,
             published_at: extract_tag_date(&entry.tag),
         });
     }
@@ -719,6 +742,22 @@ pub fn extract_build_archive(
         )
     })?;
     ensure_executable_permissions(&client);
+    if let Some(parent) = client.parent() {
+        for name in [
+            "horizon-prepare",
+            "horizon-server",
+            "horizon-ctl",
+            "sunrise-prepare",
+            "sunrise-server",
+            "cargo-horizon-mod",
+            "cargo-sunrise-mod",
+        ] {
+            let sibling = parent.join(name);
+            if sibling.is_file() {
+                ensure_executable_permissions(&sibling);
+            }
+        }
+    }
     Ok(client)
 }
 
@@ -860,13 +899,14 @@ pub fn resolve_modrinth_download(project_id: &str) -> Result<(String, String, Op
     ))
 }
 
-fn parse_mod_kind(kind_str: &str) -> ModKind {
+fn parse_mod_kind(kind_str: &str) -> Option<ModKind> {
     match kind_str.to_ascii_lowercase().as_str() {
-        "native" | "native_mod" | "native-mod" => ModKind::NativeMod,
-        "resourcepack" | "resource_pack" | "resource-pack" => ModKind::ResourcePack,
-        "shader" | "shaderpack" | "shader_pack" | "shader-pack" => ModKind::ShaderPack,
-        "datapack" | "data_pack" | "data-pack" => ModKind::DataPack,
-        _ => ModKind::ContentMod,
+        "modpack" | "mod_pack" | "mod-pack" => None,
+        "native" | "native_mod" | "native-mod" => Some(ModKind::NativeMod),
+        "resourcepack" | "resource_pack" | "resource-pack" => Some(ModKind::ResourcePack),
+        "shader" | "shaderpack" | "shader_pack" | "shader-pack" => Some(ModKind::ShaderPack),
+        "datapack" | "data_pack" | "data-pack" => Some(ModKind::DataPack),
+        _ => Some(ModKind::ContentMod),
     }
 }
 
@@ -932,11 +972,16 @@ fn parse_horizon_mod_index(val: &serde_json::Value, engine: &EngineId) -> Vec<Mo
         if (id.is_empty() && name.is_empty()) || revoked_projects.contains(&id) {
             continue;
         }
-        let kind = parse_mod_kind(item["kind"].as_str().unwrap_or("native-mod"));
+        let Some(kind) = parse_mod_kind(item["kind"].as_str().unwrap_or("native-mod")) else {
+            continue;
+        };
 
         // Horizon's `versions` array is ordered newest-first; pick the first non-revoked version.
         let latest_ver = item["versions"].as_array().and_then(|versions| {
             versions.iter().find(|v| {
+                if v["revoked"].as_bool() == Some(true) {
+                    return false;
+                }
                 let hash = v["file"]["sha256"]
                     .as_str()
                     .unwrap_or("")
@@ -951,6 +996,9 @@ fn parse_horizon_mod_index(val: &serde_json::Value, engine: &EngineId) -> Vec<Mo
             .or_else(|| item["url"].as_str())
             .filter(|u| verify_safe_url(u).is_ok())
             .map(str::to_string);
+        if download_url.is_none() {
+            continue;
+        }
 
         let sha256 = latest_ver
             .and_then(|v| v["file"]["sha256"].as_str())
@@ -1110,12 +1158,14 @@ pub fn fetch_sunrise_mod_registry(engine: &EngineId) -> Result<Vec<ModEntry>> {
         if id.is_empty() && name.is_empty() {
             continue;
         }
-        let kind = parse_mod_kind(
+        let Some(kind) = parse_mod_kind(
             item["kind"]
                 .as_str()
                 .or_else(|| item["type"].as_str())
                 .unwrap_or("native-mod"),
-        );
+        ) else {
+            continue;
+        };
         let latest_release = item["releases"]
             .as_array()
             .and_then(|arr| arr.last());
@@ -1312,6 +1362,19 @@ pub fn install_mod_entry(
     instance_game_dir: &Path,
     engine: &EngineId,
 ) -> Result<ModEntry> {
+    if !entry.compatible_engines.is_empty() && !entry.compatible_engines.contains(engine) {
+        let supported: Vec<&str> = entry
+            .compatible_engines
+            .iter()
+            .map(EngineId::as_str)
+            .collect();
+        bail!(
+            "Mod/pack '{}' targets [{}], which is incompatible with engine '{}'",
+            entry.name,
+            supported.join(", "),
+            engine
+        );
+    }
     let dest_dir = instance_game_dir.join(entry.kind.folder_name(engine));
     std::fs::create_dir_all(&dest_dir)?;
 
@@ -1593,19 +1656,40 @@ pub fn upload_scrubbed_log_to_mclogs(scrubbed_content: &str) -> Result<String> {
     Ok(url)
 }
 
-/// Standalone, thread-safe helper for background workers: fetches GitHub Releases for an engine,
+/// Looks up the SHA-256 digest of a GitHub release asset from the sibling `SHA256SUMS` file
+/// when the release metadata omitted an inline `digest`.
+pub fn resolve_github_release_sha256(download_url: &str) -> Option<String> {
+    let (prefix, rest) = download_url.split_once("/releases/download/")?;
+    let tag = rest.split('/').next().filter(|t| !t.is_empty())?;
+    let sums_url = format!("{prefix}/releases/download/{tag}/SHA256SUMS");
+    verify_safe_url(&sums_url).ok()?;
+    let asset_name = filename_from_url(download_url);
+    lookup_sha256_in_sums(&sums_url, &asset_name)
+}
+
+/// Standalone, thread-safe helper for background workers: fetches releases for an engine,
+/// selects the pinned version (if requested and available) or the preferred channel's latest build,
 /// downloads the matching OS archive over verified HTTPS, validates its SHA-256 digest,
 /// extracts it, and returns [`DownloadedBuild`].
-pub fn download_latest_engine_build(
+pub fn download_engine_build(
     repo_url: &str,
     engine: &EngineId,
     preferred_channel: BuildChannel,
+    pinned_version: Option<&str>,
     data_root: &Path,
 ) -> Result<DownloadedBuild> {
     let releases = fetch_engine_releases(repo_url, engine)?;
-    let candidate = releases
-        .iter()
-        .find(|b| b.channel == preferred_channel && b.download_url.is_some())
+    let candidate = pinned_version
+        .and_then(|pin| {
+            releases
+                .iter()
+                .find(|b| b.version == pin && b.download_url.is_some())
+        })
+        .or_else(|| {
+            releases
+                .iter()
+                .find(|b| b.channel == preferred_channel && b.download_url.is_some())
+        })
         .or_else(|| releases.iter().find(|b| b.download_url.is_some()))
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -1626,7 +1710,11 @@ pub fn download_latest_engine_build(
         .join(&safe_version);
     let archive_path = build_dir.join(filename);
 
-    let sha256 = download_verified_file(url, &archive_path, candidate.sha256.as_deref(), None)?;
+    let expected_sha = candidate
+        .sha256
+        .clone()
+        .or_else(|| resolve_github_release_sha256(url));
+    let sha256 = download_verified_file(url, &archive_path, expected_sha.as_deref(), None)?;
     let bin_path = extract_build_archive(&archive_path, &build_dir.join("extracted"), engine)?;
     Ok(DownloadedBuild {
         version: candidate.version.clone(),
@@ -1634,7 +1722,21 @@ pub fn download_latest_engine_build(
         binary_path: bin_path,
         sha256,
         download_url: url.to_string(),
+        commit: candidate.commit.clone(),
+        published_at: candidate.published_at,
     })
+}
+
+/// Standalone, thread-safe helper for background workers: fetches releases for an engine,
+/// downloads the matching OS archive over verified HTTPS, validates its SHA-256 digest,
+/// extracts it, and returns [`DownloadedBuild`].
+pub fn download_latest_engine_build(
+    repo_url: &str,
+    engine: &EngineId,
+    preferred_channel: BuildChannel,
+    data_root: &Path,
+) -> Result<DownloadedBuild> {
+    download_engine_build(repo_url, engine, preferred_channel, None, data_root)
 }
 
 #[cfg(test)]
@@ -1822,6 +1924,7 @@ mod tests {
 
     #[test]
     fn parses_horizon_signed_dist_releases_envelope() {
+        let full_commit = "c666da0123456789abcdef0123456789abcdef01";
         let payload = serde_json::json!({
             "format": 2,
             "role": "releases",
@@ -1834,6 +1937,12 @@ mod tests {
                     ]
                 },
                 {
+                    "tag": format!("sdk-{full_commit}"),
+                    "files": [
+                        { "name": "sdk.json", "sha256": "5555555555555555555555555555555555555555555555555555555555555555" }
+                    ]
+                },
+                {
                     "tag": "nightly-2026-12-20-c666da0",
                     "minecraft": "26.3",
                     "files": [
@@ -1841,6 +1950,15 @@ mod tests {
                         { "name": "horizon-windows-x64.zip", "sha256": "2222222222222222222222222222222222222222222222222222222222222222" },
                         { "name": "horizon-macos-arm64.zip", "sha256": "3333333333333333333333333333333333333333333333333333333333333333" },
                         { "name": "horizon-server-linux-x86_64.tar.gz", "sha256": "4444444444444444444444444444444444444444444444444444444444444444" }
+                    ]
+                },
+                {
+                    "tag": "nightly-2026-12-19-deadbee",
+                    "minecraft": "26.3",
+                    "files": [
+                        { "name": "horizon-linux-x86_64.tar.gz", "sha256": "6666666666666666666666666666666666666666666666666666666666666666" },
+                        { "name": "horizon-windows-x64.zip", "sha256": "7777777777777777777777777777777777777777777777777777777777777777" },
+                        { "name": "horizon-macos-arm64.zip", "sha256": "8888888888888888888888888888888888888888888888888888888888888888" }
                     ]
                 }
             ]
@@ -1869,13 +1987,15 @@ mod tests {
             &EngineId::new("horizon"),
         )
         .unwrap();
-        assert_eq!(builds.len(), 1);
+        assert_eq!(builds.len(), 2);
         let b = &builds[0];
         assert_eq!(b.version, "nightly-2026-12-20-c666da0");
         assert_eq!(b.channel, BuildChannel::Nightly);
-        assert_eq!(b.commit.as_deref(), Some("c666da0"));
+        assert_eq!(b.commit.as_deref(), Some(full_commit));
         assert!(b.download_url.as_deref().unwrap().starts_with("https://dl.playhorizon.dev/nightly-2026-12-20-c666da0/horizon-"));
         assert!(b.sha256.is_some());
+        assert_eq!(builds[1].version, "nightly-2026-12-19-deadbee");
+        assert_eq!(builds[1].commit, None);
     }
 
     #[test]
@@ -1945,5 +2065,98 @@ mod tests {
             m.download_url.as_deref(),
             Some("https://github.com/horizon-rust/horizon-mods/releases/download/3dskinlayers-1.0.0/3dskinlayers-1.0.0.hmod")
         );
+    }
+
+    #[test]
+    fn horizon_mod_index_skips_modpacks_revoked_versions_and_missing_urls() {
+        let index = serde_json::json!({
+            "schema": 1,
+            "projects": [
+                {
+                    "id": "some_pack",
+                    "kind": "modpack",
+                    "name": "Pack",
+                    "versions": [{
+                        "version": "1.0.0",
+                        "file": {
+                            "name": "pack-1.0.0.hmod",
+                            "url": "https://github.com/horizon-rust/horizon-mods/releases/download/p/pack.hmod",
+                            "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+                        }
+                    }]
+                },
+                {
+                    "id": "revoked_flag_mod",
+                    "kind": "native-mod",
+                    "name": "Revoked Flag Mod",
+                    "versions": [{
+                        "version": "2.0.0",
+                        "revoked": true,
+                        "file": {
+                            "name": "bad.hmod",
+                            "url": "https://github.com/horizon-rust/horizon-mods/releases/download/b/bad.hmod",
+                            "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+                        }
+                    }]
+                },
+                {
+                    "id": "no_url_mod",
+                    "kind": "native-mod",
+                    "name": "No URL Mod",
+                    "versions": [{
+                        "version": "1.0.0",
+                        "file": {
+                            "name": "missing.hmod"
+                        }
+                    }]
+                },
+                {
+                    "id": "good_mod",
+                    "kind": "native-mod",
+                    "name": "Good Mod",
+                    "versions": [{
+                        "version": "1.0.0",
+                        "file": {
+                            "name": "good.hmod",
+                            "url": "https://github.com/horizon-rust/horizon-mods/releases/download/g/good.hmod",
+                            "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+                        }
+                    }]
+                }
+            ]
+        });
+        let mods = parse_horizon_mod_index(&index, &EngineId::new("horizon"));
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].id, "good_mod");
+    }
+
+    #[test]
+    fn install_mod_entry_rejects_mismatched_engine_before_touching_disk_or_network() {
+        let dir = std::env::temp_dir().join(format!("sunrise-engine-mismatch-{}", uuid::Uuid::new_v4()));
+        let entry = ModEntry {
+            id: "horizon_only".into(),
+            name: "Horizon Only".into(),
+            version: "1.0.0".into(),
+            kind: ModKind::NativeMod,
+            source: "Horizon Registry".into(),
+            author: "dev".into(),
+            summary: String::new(),
+            compatible_engines: vec![EngineId::new("horizon")],
+            download_url: Some(
+                "https://github.com/horizon-rust/horizon-mods/releases/download/x/x.hmod".into(),
+            ),
+            icon_url: None,
+            sha256: None,
+            sha512: None,
+            update_available: None,
+            installed_path: None,
+            enabled: true,
+            native_pin: None,
+            uses_mixins: false,
+            compatible_builds: vec![],
+        };
+        let err = install_mod_entry(&entry, &dir, &EngineId::new("sunrise")).unwrap_err();
+        assert!(err.to_string().contains("incompatible with engine 'sunrise'"));
+        assert!(!dir.exists());
     }
 }

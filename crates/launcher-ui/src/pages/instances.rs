@@ -231,22 +231,20 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .disabled(selected_instance.is_none())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(src) = this.service.selected_instance().cloned() {
-                                            let dup = Instance::new(
-                                                format!("{} (Copy)", src.name),
-                                                src.group.clone(),
-                                                src.engine.clone(),
-                                                &this.service.data_root(),
-                                            );
-                                            let _ = std::fs::create_dir_all(&dup.game_dir);
-                                            this.service.instances.selected_instance_id = Some(dup.id.clone());
-                                            this.service.instances.instances.push(dup);
-                                            let _ = this.service.save_all();
-                                            this.mods_page = 0;
-                                            this.live_modrinth_results.clear();
-                                            this.last_native_check = None;
-                                            this.refresh_worlds_cache();
-                                            this.refresh_installed_mods_cache();
-                                            this.set_status("Duplicated selected instance.", cx);
+                                            match this.service.instance_duplicate(&src.id) {
+                                                Ok(dup) => {
+                                                    this.mods_page = 0;
+                                                    this.live_modrinth_results.clear();
+                                                    this.last_native_check = None;
+                                                    this.refresh_worlds_cache();
+                                                    this.refresh_installed_mods_cache();
+                                                    this.set_status(
+                                                        format!("Duplicated instance as '{}'.", dup.name),
+                                                        cx,
+                                                    );
+                                                }
+                                                Err(e) => this.set_status(format!("Duplicate failed: {e}"), cx),
+                                            }
                                         }
                                     }))
                                     .child("Duplicate"),
@@ -286,9 +284,10 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .variant(ButtonVariant::Tonal)
                                     .disabled(selected_instance.is_none())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let custom = this.mc_dir_input.read(cx).value().trim().to_string();
-                                        let source = if !custom.is_empty() {
-                                            Some(std::path::PathBuf::from(custom))
+                                        let raw = this.mc_dir_input.read(cx).value().to_string();
+                                        let cleaned = launcher_core::mc_install::clean_user_path(&raw);
+                                        let source = if !cleaned.as_os_str().is_empty() {
+                                            Some(cleaned)
                                         } else {
                                             this.service.settings.minecraft_install_dir.clone().or_else(|| {
                                                 this.detected_mc_installs.first().map(|m| m.root_dir.clone())
@@ -361,12 +360,13 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .on_click(cx.listener({
                                         let eng = selected_engine.clone();
                                         move |this, _, _, cx| {
-                                            let path_str = this.build_path_input.read(cx).value().trim().to_string();
-                                            if path_str.is_empty() {
+                                            let raw = this.build_path_input.read(cx).value().to_string();
+                                            let cleaned = launcher_core::mc_install::clean_user_path(&raw);
+                                            if cleaned.as_os_str().is_empty() {
                                                 this.set_status("Enter a build archive or binary path first.", cx);
                                                 return;
                                             }
-                                            match this.service.import_local_build(std::path::Path::new(&path_str), &eng) {
+                                            match this.service.import_local_build(&cleaned, &eng) {
                                                 Ok(b) => {
                                                     this.last_native_check = None;
                                                     this.refresh_native_status_cache();
@@ -381,16 +381,18 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .child(
                                 MaterialButton::new("inst-refresh-releases-btn")
                                     .variant(ButtonVariant::Outlined)
+                                    .disabled(app.is_refreshing_releases)
                                     .on_click(cx.listener({
                                         let eng = selected_engine.clone();
                                         move |this, _, _, cx| {
-                                            match this.service.refresh_engine_releases(&eng) {
-                                                Ok(n) => this.set_status(format!("Refreshed {n} release(s) for {eng}."), cx),
-                                                Err(e) => this.set_status(format!("Refresh failed: {e}"), cx),
-                                            }
+                                            this.start_background_refresh_releases(eng.clone(), cx);
                                         }
                                     }))
-                                    .child("Refresh Releases"),
+                                    .child(if app.is_refreshing_releases {
+                                        "Refreshing..."
+                                    } else {
+                                        "Refresh Releases"
+                                    }),
                             ),
                     )
                     .child(
@@ -398,9 +400,10 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             engine_builds.into_iter().take(6).map(|b| {
                                 let ver = b.version.clone();
                                 let is_pinned = selected_pinned.as_deref() == Some(ver.as_str());
+                                let is_prepared = app.service.has_prepared_resources(&b);
                                 ListItem::new(format!("build-row-{}", b.version), format!("{} ({})", b.version, b.channel.label()))
                                     .supporting(if b.installed {
-                                        if b.prepared { "Installed & Prepared" } else { "Installed (resources not prepared)" }
+                                        if is_prepared { "Installed & Prepared" } else { "Installed (resources not prepared)" }
                                     } else {
                                         "Available for download"
                                     })

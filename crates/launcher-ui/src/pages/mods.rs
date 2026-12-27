@@ -603,7 +603,12 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                 ),
             )
         })
-        .child(
+        .child({
+            let installed_ids: HashSet<String> = app
+                .cached_installed_mods
+                .iter()
+                .map(|m| m.id.to_ascii_lowercase())
+                .collect();
             div().flex().flex_col().gap(rem(0.75)).children(
                 page_entries.into_iter().zip(page_icons).enumerate().map(
                     |(idx, (m, icon_path))| {
@@ -612,6 +617,12 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                         let mod_for_hash = m.clone();
                         let mod_for_vt = m.clone();
                         let installed_path_opt = m.installed_path.clone();
+                        let already_installed = installed_path_opt.is_none()
+                            && installed_ids.contains(&m.id.to_ascii_lowercase());
+                        let is_installable = m.download_url.as_deref().is_some_and(|u| {
+                            (m.source == "Modrinth" && u.starts_with("https://modrinth.com/"))
+                                || launcher_core::net::filename_from_url(u).contains('.')
+                        });
                         let is_enabled = m.enabled;
                         let mod_name_toggle = m.name.clone();
                         let mod_name_remove = m.name.clone();
@@ -747,9 +758,20 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                 .flex_wrap()
                                                 .gap(rem(0.5))
                                                 .pt(rem(0.25))
+                                                .when(already_installed, |el| {
+                                                    el.child(status_fact_chip(
+                                                        format!(
+                                                            "mod-installed-badge-{current_page}-{idx}-{}",
+                                                            m.id
+                                                        ),
+                                                        "Installed",
+                                                        StatusKind::Success,
+                                                    ))
+                                                })
                                                 .when(
                                                     installed_path_opt.is_none()
-                                                        && m.download_url.is_some(),
+                                                        && !already_installed
+                                                        && is_installable,
                                                     |el| {
                                                         el.child(
                                                             MaterialButton::new(format!(
@@ -934,8 +956,8 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                         )
                     },
                 ),
-            ),
-        )
+            )
+        })
         .when(total_items > 0, |el| {
             el.child(
                 div()

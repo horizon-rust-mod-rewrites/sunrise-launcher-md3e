@@ -261,46 +261,6 @@ impl ModProvider for SunriseModProvider {
     fn curated_catalog(&self) -> Vec<ModEntry> {
         vec![
             ModEntry {
-                id: "sunrise-extras-hud".into(),
-                name: "Sunrise HUD Extras".into(),
-                summary: "Lightweight native Rust HUD overlays, coordinates, and FPS telemetry.".into(),
-                version: "0.4.2".into(),
-                author: "sunrise-org".into(),
-                kind: ModKind::NativeMod,
-                source: "Sunrise Registry".into(),
-                compatible_engines: vec![EngineId::new(SUNRISE_ENGINE_ID)],
-                enabled: false,
-                installed_path: None,
-                download_url: Some("https://github.com/sunrise-org/sunrise-mods".into()),
-                icon_url: None,
-                sha256: None,
-                sha512: None,
-                update_available: None,
-                native_pin: None,
-                uses_mixins: false,
-                compatible_builds: Vec::new(),
-            },
-            ModEntry {
-                id: "sunrise-copper-tools".into(),
-                name: "Copper Craftables (.smod)".into(),
-                summary: "Data-driven .smod content pack adding copper tools and decorative blocks.".into(),
-                version: "1.1.0".into(),
-                author: "sunrise-community".into(),
-                kind: ModKind::ContentMod,
-                source: "Sunrise Registry".into(),
-                compatible_engines: vec![EngineId::new(SUNRISE_ENGINE_ID)],
-                enabled: false,
-                installed_path: None,
-                download_url: Some("https://github.com/sunrise-org/sunrise-mods".into()),
-                icon_url: None,
-                sha256: None,
-                sha512: None,
-                update_available: None,
-                native_pin: None,
-                uses_mixins: false,
-                compatible_builds: Vec::new(),
-            },
-            ModEntry {
                 id: "faithful-32x".into(),
                 name: "Faithful 32x".into(),
                 summary: "Classic 32x vanilla-faithful resource pack from Modrinth.".into(),
@@ -374,22 +334,13 @@ impl ModProvider for SunriseModProvider {
 
     fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
         let q = query.trim().to_ascii_lowercase();
-        let mut merged = self.curated_catalog();
-        if engine.as_str() == SUNRISE_ENGINE_ID
+        let merged = if engine.as_str() == SUNRISE_ENGINE_ID
             && matches!(kind, ModKind::NativeMod | ModKind::ContentMod)
-            && let Ok(live) = launcher_core::net::fetch_sunrise_mod_registry(engine)
-            && !live.is_empty()
         {
-            let mut seen: std::collections::HashSet<String> =
-                live.iter().map(|m| m.id.clone()).collect();
-            let mut combined = live;
-            for item in merged {
-                if seen.insert(item.id.clone()) {
-                    combined.push(item);
-                }
-            }
-            merged = combined;
-        }
+            launcher_core::net::fetch_sunrise_mod_registry(engine).unwrap_or_default()
+        } else {
+            self.curated_catalog()
+        };
 
         Ok(merged
             .into_iter()

@@ -76,9 +76,28 @@ fn platform_archive_names() -> &'static [&'static str] {
             "sunrise-launcher-md3e-windows-x64.zip",
         ]
     } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            &[
+                "sunrise-launcher-md3e-macos-arm64.tar.gz",
+                "sunrise-launcher-md3e-macos-arm64.zip",
+                "sunrise-launcher-md3e-macos-x86_64.tar.gz",
+                "sunrise-launcher-md3e-macos-x64.tar.gz",
+                "sunrise-launcher-md3e-macos-x64.zip",
+            ]
+        } else {
+            &[
+                "sunrise-launcher-md3e-macos-x86_64.tar.gz",
+                "sunrise-launcher-md3e-macos-x64.tar.gz",
+                "sunrise-launcher-md3e-macos-x64.zip",
+                "sunrise-launcher-md3e-macos-arm64.tar.gz",
+                "sunrise-launcher-md3e-macos-arm64.zip",
+            ]
+        }
+    } else if cfg!(target_arch = "aarch64") {
         &[
-            "sunrise-launcher-md3e-macos-arm64.tar.gz",
-            "sunrise-launcher-md3e-macos-arm64.zip",
+            "sunrise-launcher-md3e-linux-aarch64.tar.gz",
+            "sunrise-launcher-md3e-linux-arm64.tar.gz",
+            "sunrise-launcher-md3e-linux-x86_64.tar.gz",
         ]
     } else {
         &["sunrise-launcher-md3e-linux-x86_64.tar.gz"]
@@ -438,25 +457,45 @@ pub fn download_and_install_update_with_token(
     let extract_dir = update_dir.join("extracted");
     extract_archive(&archive_path, &extract_dir)?;
 
-    let new_ui = find_file_recursive(&extract_dir, ui_binary_name()).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Update archive did not contain {}",
-            ui_binary_name()
-        )
-    })?;
+    apply_extracted_update(&extract_dir, &current_exe)?;
 
-    replace_executable_in_place(&new_ui, &current_exe)?;
+    Ok(current_exe)
+}
+
+/// Applies extracted launcher binaries over `current_exe` (and its sibling UI/CLI executable if
+/// present), matching CLI-to-CLI and UI-to-UI so CLI updates never overwrite the CLI with the GUI.
+pub fn apply_extracted_update(extract_dir: &Path, current_exe: &Path) -> Result<()> {
+    let cur_name = current_exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let is_cli = if cfg!(windows) {
+        cur_name.eq_ignore_ascii_case(cli_binary_name())
+    } else {
+        cur_name == cli_binary_name()
+    };
+
+    let (primary_name, sibling_name) = if is_cli {
+        (cli_binary_name(), ui_binary_name())
+    } else {
+        (ui_binary_name(), cli_binary_name())
+    };
+
+    let new_primary = find_file_recursive(extract_dir, primary_name).ok_or_else(|| {
+        anyhow::anyhow!("Update archive did not contain {primary_name}")
+    })?;
+    replace_executable_in_place(&new_primary, current_exe)?;
 
     if let Some(parent) = current_exe.parent() {
-        let sibling_cli = parent.join(cli_binary_name());
-        if sibling_cli.is_file()
-            && let Some(new_cli) = find_file_recursive(&extract_dir, cli_binary_name())
+        let sibling_target = parent.join(sibling_name);
+        if sibling_target.is_file()
+            && let Some(new_sibling) = find_file_recursive(extract_dir, sibling_name)
         {
-            let _ = replace_executable_in_place(&new_cli, &sibling_cli);
+            let _ = replace_executable_in_place(&new_sibling, &sibling_target);
         }
     }
 
-    Ok(current_exe)
+    Ok(())
 }
 
 /// Removes leftover `*.old` executable files beside `current_exe()` after a Windows self-update.
@@ -496,6 +535,29 @@ mod tests {
 
         replace_executable_in_place(&new_bin, &target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new-exe-bytes");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_extracted_update_matches_cli_and_ui_binaries_correctly() {
+        let dir = std::env::temp_dir().join(format!("sunrise-selfup-cli-{}", uuid::Uuid::new_v4()));
+        let install = dir.join("install");
+        let extract = dir.join("extract");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&extract).unwrap();
+
+        let cur_cli = install.join(cli_binary_name());
+        let cur_ui = install.join(ui_binary_name());
+        std::fs::write(&cur_cli, b"old-cli").unwrap();
+        std::fs::write(&cur_ui, b"old-ui").unwrap();
+
+        std::fs::write(extract.join(cli_binary_name()), b"new-cli").unwrap();
+        std::fs::write(extract.join(ui_binary_name()), b"new-ui").unwrap();
+
+        apply_extracted_update(&extract, &cur_cli).unwrap();
+        assert_eq!(std::fs::read(&cur_cli).unwrap(), b"new-cli");
+        assert_eq!(std::fs::read(&cur_ui).unwrap(), b"new-ui");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

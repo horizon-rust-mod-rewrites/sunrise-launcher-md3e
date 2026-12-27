@@ -277,48 +277,7 @@ impl ModProvider for HorizonModProvider {
     }
 
     fn curated_catalog(&self) -> Vec<ModEntry> {
-        vec![
-            ModEntry {
-                id: "horizon-sodium-rs".into(),
-                name: "Horizon Render Boost (Rust)".into(),
-                summary: "Chunk meshing and renderer optimization rewrite for Horizon Rust.".into(),
-                version: "0.1.0".into(),
-                author: "horizon-rust-mod-rewrites".into(),
-                kind: ModKind::NativeMod,
-                source: "Horizon Rust Rewrites".into(),
-                compatible_engines: vec![EngineId::new(HORIZON_ENGINE_ID)],
-                enabled: false,
-                installed_path: None,
-                download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
-                icon_url: None,
-                sha256: None,
-                sha512: None,
-                update_available: None,
-                native_pin: None,
-                uses_mixins: false,
-                compatible_builds: Vec::new(),
-            },
-            ModEntry {
-                id: "horizon-minimap-rs".into(),
-                name: "Horizon Minimap (Rust)".into(),
-                summary: "Native Rust minimap and waypoint mod rewritten for Horizon.".into(),
-                version: "0.1.0".into(),
-                author: "horizon-rust-mod-rewrites".into(),
-                kind: ModKind::NativeMod,
-                source: "Horizon Rust Rewrites".into(),
-                compatible_engines: vec![EngineId::new(HORIZON_ENGINE_ID)],
-                enabled: false,
-                installed_path: None,
-                download_url: Some("https://github.com/horizon-rust-mod-rewrites".into()),
-                icon_url: None,
-                sha256: None,
-                sha512: None,
-                update_available: None,
-                native_pin: None,
-                uses_mixins: false,
-                compatible_builds: Vec::new(),
-            },
-        ]
+        Vec::new()
     }
 
     fn search(&self, query: &str, kind: ModKind, engine: &EngineId) -> Result<Vec<ModEntry>> {
@@ -326,22 +285,9 @@ impl ModProvider for HorizonModProvider {
             return Ok(Vec::new());
         }
         let q = query.trim().to_ascii_lowercase();
-        let mut merged = self.curated_catalog();
-        if let Ok(live) = launcher_core::net::fetch_horizon_mod_registry(engine)
-            && !live.is_empty()
-        {
-            let mut seen: std::collections::HashSet<String> =
-                live.iter().map(|m| m.id.clone()).collect();
-            let mut combined = live;
-            for item in merged {
-                if seen.insert(item.id.clone()) {
-                    combined.push(item);
-                }
-            }
-            merged = combined;
-        }
+        let live = launcher_core::net::fetch_horizon_mod_registry(engine).unwrap_or_default();
 
-        Ok(merged
+        Ok(live
             .into_iter()
             .filter(|m| m.kind == kind)
             .filter(|m| {
