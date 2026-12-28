@@ -1,6 +1,8 @@
 //! Clean-room native Rust mod compilation, compatibility checking, toolchain management, and publishing.
 
 pub mod horizon_native;
+pub mod horizon_patch;
+pub mod horizon_surface;
 pub mod package;
 pub mod publish;
 pub mod sdk;
@@ -680,7 +682,7 @@ pub fn check_instance_native_mods(
             )?;
             run_check_with_needs(&tool_bin, &stage_dir, &expected_ids, &sdk, cancel, console)?
         } else if instance.engine.as_str() == "horizon" {
-            horizon_native::check_horizon_mods(&enabled, &sdk, cancel, console)?
+            horizon_native::check_horizon_mods(data_root, &enabled, &sdk, cancel, console)?
         } else {
             stage_mods_to_dir(
                 data_root,
@@ -897,7 +899,7 @@ fn build_native_pipeline(
         let initial_check = if let Some(ref bin) = tool_bin {
             run_check_with_needs(bin, &stage_dir, &initial_ids, &sdk, cancel, console)?
         } else {
-            horizon_native::check_horizon_mods(&mods, &sdk, cancel, console)?
+            horizon_native::check_horizon_mods(data_root, &mods, &sdk, cancel, console)?
         };
 
         let mut initial_left_out = Vec::new();
@@ -1005,7 +1007,7 @@ fn build_native_pipeline(
                 anyhow::anyhow!("native-check returned no build route after filtering incompatible mods")
             })?
         } else {
-            let recheck = horizon_native::check_horizon_mods(&active_mods, &sdk, cancel, console)?;
+            let recheck = horizon_native::check_horizon_mods(data_root, &active_mods, &sdk, cancel, console)?;
             recheck.route.ok_or_else(|| {
                 anyhow::anyhow!("native-check returned no build route after filtering incompatible mods")
             })?
@@ -1097,15 +1099,15 @@ fn build_native_pipeline(
                     console,
                 )
             } else {
-                horizon_native::build_horizon_api_mods(
+                horizon_native::build_horizon_mods(
+                    data_root,
                     &tc,
                     &work_dir,
                     &cargo_home,
                     &tmp_root,
+                    &sdk,
                     &package,
                     &active_mods,
-                    &commit,
-                    &sdk.index.mixins.rev,
                     target,
                     cancel,
                     &|id, done, total| {
@@ -1590,8 +1592,11 @@ mod tests {
                     has_bridges: false,
                     has_loops: false,
                     has_state: false,
+                    ..Default::default()
                 },
                 manifest_filename: "sunrise-mod.toml".into(),
+                internals: Vec::new(),
+                dependency_features: BTreeMap::new(),
             },
             source_path: PathBuf::from("m.smod"),
             enabled: true,

@@ -39,7 +39,84 @@ pub struct ModDependency {
     pub optional: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixinSpec {
+    pub id: String,
+    pub target: String,
+    pub kind: String,
+    pub helper: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub options: toml::Table,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupportModuleSpec {
+    pub id: String,
+    pub file: String,
+    pub name: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BridgeSpec {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    #[serde(default)]
+    pub fields: toml::Table,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopSpec {
+    pub id: String,
+    pub loop_name: String,
+    pub helper: String,
+    pub with: String,
+    #[serde(default = "default_loop_priority")]
+    pub priority: i32,
+}
+
+fn default_loop_priority() -> i32 {
+    1000
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternalDecl {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModDepFeatures {
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default = "default_dep_features")]
+    pub default_features: bool,
+}
+
+fn default_dep_features() -> bool {
+    true
+}
+
+impl Default for ModDepFeatures {
+    fn default() -> Self {
+        Self {
+            features: Vec::new(),
+            default_features: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeSection {
     pub game: String,
     pub engine_commit: String,
@@ -50,9 +127,17 @@ pub struct NativeSection {
     pub has_bridges: bool,
     pub has_loops: bool,
     pub has_state: bool,
+    #[serde(default)]
+    pub mixin_rows: Vec<MixinSpec>,
+    #[serde(default)]
+    pub module_rows: Vec<SupportModuleSpec>,
+    #[serde(default)]
+    pub bridge_rows: Vec<BridgeSpec>,
+    #[serde(default)]
+    pub loop_rows: Vec<LoopSpec>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NativeModManifest {
     pub id: String,
     pub name: String,
@@ -63,6 +148,10 @@ pub struct NativeModManifest {
     pub dependencies: Vec<ModDependency>,
     pub native: NativeSection,
     pub manifest_filename: String,
+    #[serde(default)]
+    pub internals: Vec<InternalDecl>,
+    #[serde(default)]
+    pub dependency_features: BTreeMap<String, ModDepFeatures>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +289,204 @@ fn has_nonempty_array(tbl: &toml::map::Map<String, toml::Value>, keys: &[&str]) 
     })
 }
 
+fn array_tables<'a>(
+    tbl: &'a toml::map::Map<String, toml::Value>,
+    keys: &[&str],
+) -> Vec<&'a toml::Table> {
+    let mut out = Vec::new();
+    for k in keys {
+        if let Some(arr) = tbl.get(*k).and_then(toml::Value::as_array) {
+            for item in arr {
+                if let Some(t) = item.as_table() {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_mixin_rows(native: &toml::map::Map<String, toml::Value>) -> Vec<MixinSpec> {
+    array_tables(native, &["mixin", "mixins"])
+        .into_iter()
+        .map(|tbl| {
+            let mut options = tbl.clone();
+            let take_str = |opts: &mut toml::Table, key: &str| {
+                opts.remove(key)
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            };
+            let id = take_str(&mut options, "id");
+            let target = take_str(&mut options, "target");
+            let kind = take_str(&mut options, "kind");
+            let helper = take_str(&mut options, "helper");
+            let fingerprint = options
+                .remove("fingerprint")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .filter(|s| !s.is_empty());
+            MixinSpec {
+                id,
+                target,
+                kind,
+                helper,
+                fingerprint,
+                options,
+            }
+        })
+        .collect()
+}
+
+fn parse_module_rows(native: &toml::map::Map<String, toml::Value>) -> Vec<SupportModuleSpec> {
+    array_tables(native, &["module", "modules"])
+        .into_iter()
+        .map(|tbl| {
+            let get = |k: &str| {
+                tbl.get(k)
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let visibility = tbl
+                .get("visibility")
+                .and_then(toml::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            SupportModuleSpec {
+                id: get("id"),
+                file: get("file"),
+                name: get("name"),
+                source: get("source"),
+                visibility,
+            }
+        })
+        .collect()
+}
+
+fn parse_bridge_rows(native: &toml::map::Map<String, toml::Value>) -> Vec<BridgeSpec> {
+    array_tables(native, &["bridge", "bridges"])
+        .into_iter()
+        .map(|tbl| {
+            let get = |k: &str| {
+                tbl.get(k)
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let member = tbl
+                .get("member")
+                .and_then(toml::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            BridgeSpec {
+                id: get("id"),
+                kind: get("kind"),
+                target: get("target"),
+                member,
+                fields: tbl.clone(),
+            }
+        })
+        .collect()
+}
+
+fn parse_loop_rows(native: &toml::map::Map<String, toml::Value>) -> Vec<LoopSpec> {
+    array_tables(native, &["loop", "loops"])
+        .into_iter()
+        .map(|tbl| {
+            let get = |k: &str| {
+                tbl.get(k)
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let priority = tbl
+                .get("priority")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or_else(default_loop_priority);
+            LoopSpec {
+                id: get("id"),
+                loop_name: get("loop"),
+                helper: get("helper"),
+                with: get("with"),
+                priority,
+            }
+        })
+        .collect()
+}
+
+fn parse_internals(doc: &toml::Table) -> Vec<InternalDecl> {
+    let Some(arr) = doc.get("internals").and_then(toml::Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(toml::Value::as_table)
+        .filter_map(|tbl| {
+            let path = tbl.get("path").and_then(toml::Value::as_str)?.trim();
+            if path.is_empty() {
+                return None;
+            }
+            let kind = tbl
+                .get("kind")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let hash = tbl
+                .get("hash")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(InternalDecl {
+                path: path.to_string(),
+                kind,
+                hash,
+            })
+        })
+        .collect()
+}
+
+fn parse_dependency_features(val: Option<&toml::Value>) -> BTreeMap<String, ModDepFeatures> {
+    let mut out = BTreeMap::new();
+    let Some(val) = val else {
+        return out;
+    };
+    if let Some(tbl) = val.as_table() {
+        for (k, v) in tbl {
+            let id = k.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if let Some(dt) = v.as_table() {
+                let features = dt
+                    .get("features")
+                    .and_then(toml::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(toml::Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let default_features = dt
+                    .get("default-features")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(true);
+                if !features.is_empty() || !default_features {
+                    out.insert(
+                        id.to_string(),
+                        ModDepFeatures {
+                            features,
+                            default_features,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_manifest_toml(
     manifest_filename: &str,
     text: &str,
@@ -264,6 +551,8 @@ pub fn parse_manifest_toml(
     };
 
     let dependencies = parse_dependencies(doc.get("dependencies"));
+    let dependency_features = parse_dependency_features(doc.get("dependencies"));
+    let internals = parse_internals(&doc);
 
     let native_tbl = doc.get("native").and_then(toml::Value::as_table);
     let native_section = if let Some(native) = native_tbl {
@@ -296,6 +585,10 @@ pub fn parse_manifest_toml(
         let has_bridges = has_nonempty_array(native, &["bridge", "bridges"]);
         let has_loops = has_nonempty_array(native, &["loop", "loops"]);
         let has_state = has_nonempty_array(native, &["state"]);
+        let mixin_rows = parse_mixin_rows(native);
+        let module_rows = parse_module_rows(native);
+        let bridge_rows = parse_bridge_rows(native);
+        let loop_rows = parse_loop_rows(native);
         Some(NativeSection {
             game,
             engine_commit,
@@ -305,6 +598,10 @@ pub fn parse_manifest_toml(
             has_bridges,
             has_loops,
             has_state,
+            mixin_rows,
+            module_rows,
+            bridge_rows,
+            loop_rows,
         })
     } else {
         None
@@ -337,6 +634,8 @@ pub fn parse_manifest_toml(
         dependencies,
         native,
         manifest_filename: manifest_filename.to_string(),
+        internals,
+        dependency_features,
     });
 
     Ok((meta, full))
@@ -779,8 +1078,11 @@ mod tests {
                     has_bridges: false,
                     has_loops: false,
                     has_state: false,
+                    ..Default::default()
                 },
                 manifest_filename: "sunrise-mod.toml".into(),
+                internals: Vec::new(),
+                dependency_features: BTreeMap::new(),
             },
             source_path: PathBuf::from(id),
             enabled: true,

@@ -32,6 +32,9 @@ fn create_launcher_service() -> anyhow::Result<LauncherService> {
 }
 
 fn main() {
+    if let Some(code) = launcher_core::native_mods::horizon_native::maybe_run_rustc_wrapper() {
+        std::process::exit(code);
+    }
     let service = create_launcher_service().expect("failed to initialize decoupled launcher core");
     let crash_log_path = service.data_root().join("crash.log");
     std::panic::set_hook(Box::new(move |info| {

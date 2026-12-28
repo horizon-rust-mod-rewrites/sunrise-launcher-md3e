@@ -366,6 +366,7 @@ pub fn verify_built_outputs(
     let mut seen_record_files: BTreeSet<&str> = BTreeSet::new();
     let mut recorded_mods: BTreeSet<&str> = BTreeSet::new();
     let mut saw_patch = false;
+    let mut saw_registry_deps = false;
     let mut mod_identities: BTreeMap<&str, &str> = BTreeMap::new();
     let mut linked_deps: Vec<Vec<(&str, &str)>> = Vec::new();
 
@@ -401,16 +402,25 @@ pub fn verify_built_outputs(
                     .ok_or_else(|| anyhow::anyhow!("Unexpected mod library record for '{id}'"))?
             }
             LibraryKind::Patch => {
-                if built.route != CheckRoute::Prebuilt
-                    || saw_patch
-                    || (id != expected_patch_id && id != "sunrise_patch")
-                {
+                if built.route != CheckRoute::Prebuilt {
                     bail!(
                         "Unexpected patch library record '{id}' on route '{}'",
                         built.route.as_str()
                     );
                 }
-                saw_patch = true;
+                if engine.as_str() == "horizon" && id == "horizon_registry_deps" {
+                    if saw_registry_deps {
+                        bail!("Duplicate patch library record '{id}'");
+                    }
+                    saw_registry_deps = true;
+                } else if !saw_patch && (id == expected_patch_id || id == "sunrise_patch") {
+                    saw_patch = true;
+                } else {
+                    bail!(
+                        "Unexpected patch library record '{id}' on route '{}'",
+                        built.route.as_str()
+                    );
+                }
                 "0"
             }
         };
@@ -730,8 +740,11 @@ mod tests {
                     has_bridges: false,
                     has_loops: false,
                     has_state: false,
+                    ..Default::default()
                 },
                 manifest_filename: "sunrise-mod.toml".into(),
+                internals: Vec::new(),
+                dependency_features: BTreeMap::new(),
             },
             source_path: tmp.join(format!("{id}.smod")),
             enabled: true,
@@ -1043,8 +1056,11 @@ mod tests {
                     has_bridges: false,
                     has_loops: false,
                     has_state: false,
+                    ..Default::default()
                 },
                 manifest_filename: "sunrise-mod.toml".into(),
+                internals: Vec::new(),
+                dependency_features: BTreeMap::new(),
             },
             source_path: tmp.join("demo.smod"),
             enabled: true,
@@ -1198,6 +1214,93 @@ mod tests {
             )
             .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verifies_horizon_prebuilt_patch_and_registry_deps_records() {
+        let tmp = std::env::temp_dir().join(format!("sunrise-pub-hz-pre-{}", uuid::Uuid::new_v4()));
+        let pkg_rt = tmp.join("runtime");
+        let pkg_api = tmp.join("api");
+        let pkg_eng = tmp.join("engine");
+        let work = tmp.join("work");
+        let cargo_home = tmp.join("cargo");
+        let tc_root = tmp.join("tc");
+        let joined_bin = work.join("prebuilt-package/bin");
+        for d in [&pkg_rt, &pkg_api, &pkg_eng, &joined_bin, &cargo_home, &tc_root] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let commit = "1111111111111111111111111111111111111111";
+        let rust_ver = "1.99.1";
+        let horizon = EngineId::new("horizon");
+        let bin = joined_bin.join(engine_exe_name(&horizon, NativeTarget::Client));
+        std::fs::write(&bin, b"horizon-exe").unwrap();
+        let mod_lib = work.join("libdemo.so");
+        let patch_lib = work.join("libhorizon_patch.so");
+        let reg_lib = work.join("libhorizon_registry_deps.so");
+        std::fs::write(&mod_lib, b"demo-dylib").unwrap();
+        std::fs::write(&patch_lib, b"patch-dylib").unwrap();
+        std::fs::write(&reg_lib, b"reg-dylib").unwrap();
+
+        let pkg = SdkPackagePaths {
+            runtime: pkg_rt,
+            api: pkg_api,
+            engine: pkg_eng,
+        };
+        let tc = ManagedToolchain {
+            dir: tc_root,
+            rust_version: rust_ver.into(),
+            target: "x86_64-unknown-linux-gnu",
+            c_toolchain: None,
+        };
+        let bundle = sample_bundle("demo", "1.0.0", commit, &tmp);
+        let artifact = BuiltArtifact {
+            route: CheckRoute::Prebuilt,
+            binary: bin,
+            libraries: vec![mod_lib.clone(), patch_lib.clone(), reg_lib.clone()],
+            packages: vec![],
+            records: vec![
+                LibraryRecord {
+                    file: "libdemo.so".into(),
+                    sha256: sha256_file(&mod_lib).unwrap(),
+                    kind: LibraryKind::Mod,
+                    mod_id: "demo".into(),
+                    identity: format!("{commit} demo 1.0.0 {rust_ver}"),
+                },
+                LibraryRecord {
+                    file: "libhorizon_patch.so".into(),
+                    sha256: sha256_file(&patch_lib).unwrap(),
+                    kind: LibraryKind::Patch,
+                    mod_id: "horizon_patch".into(),
+                    identity: format!("{commit} horizon_patch 0 {rust_ver}"),
+                },
+                LibraryRecord {
+                    file: "libhorizon_registry_deps.so".into(),
+                    sha256: sha256_file(&reg_lib).unwrap(),
+                    kind: LibraryKind::Patch,
+                    mod_id: "horizon_registry_deps".into(),
+                    identity: format!("{commit} horizon_registry_deps 0 {rust_ver}"),
+                },
+            ],
+            mods: vec!["demo".into()],
+            internals: BTreeMap::new(),
+            mixins: "e".repeat(40),
+        };
+
+        verify_built_outputs(
+            &artifact,
+            CheckRoute::Prebuilt,
+            std::slice::from_ref(&bundle),
+            commit,
+            rust_ver,
+            &horizon,
+            &pkg,
+            &work,
+            &cargo_home,
+            &tc,
+        )
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
