@@ -99,6 +99,16 @@ impl LogBuffer {
                 line.source,
                 line.message
             );
+            for secret in extra_secrets {
+                let s = secret.trim();
+                if s.len() >= 4 {
+                    text = text.replace(s, "<REDACTED>");
+                }
+            }
+            for secret in &env_secrets {
+                text = text.replace(secret.as_str(), "<REDACTED>");
+            }
+            text = scrub_bearer_and_github_tokens(&text);
             if !home.is_empty() {
                 text = text.replace(&home, "<HOME>");
             }
@@ -110,16 +120,6 @@ impl LogBuffer {
                     text = text.replace(name, "<PLAYER>");
                 }
             }
-            for secret in extra_secrets {
-                let s = secret.trim();
-                if s.len() >= 4 {
-                    text = text.replace(s, "<REDACTED>");
-                }
-            }
-            for secret in &env_secrets {
-                text = text.replace(secret.as_str(), "<REDACTED>");
-            }
-            text = scrub_bearer_and_github_tokens(&text);
             out.push_str(&text);
         }
         out
@@ -137,7 +137,12 @@ fn scrub_bearer_and_github_tokens(input: &str) -> String {
         let start = pos + rel;
         out.push_str(&text[pos..start]);
         out.push_str(&text[start..start + 7]);
-        let tok_start = start + 7;
+        let mut tok_start = start + 7;
+        let extra_spaces = text[tok_start..]
+            .find(|c: char| c != ' ' && c != '\t')
+            .unwrap_or(text.len() - tok_start);
+        out.push_str(&text[tok_start..tok_start + extra_spaces]);
+        tok_start += extra_spaces;
         let tok_len = text[tok_start..]
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
             .unwrap_or(text.len() - tok_start);
@@ -203,5 +208,24 @@ mod tests {
         assert!(!scrubbed.contains("github_pat_AbCdEf123456"));
         assert!(scrubbed.contains("Bearer <REDACTED>"));
         assert!(scrubbed.contains("<REDACTED>"));
+    }
+
+    #[test]
+    fn scrubs_secrets_before_player_names_and_handles_multi_space_bearer() {
+        let mut buf = LogBuffer::new();
+        buf.push(
+            LogLevel::Warn,
+            "net",
+            "token=ghp_123456789012345678901234567890123456 Authorization: Bearer   abc.def.ghi",
+        );
+        let scrubbed = buf.export_scrubbed_with_secrets(
+            &["ghp"],
+            &["ghp_123456789012345678901234567890123456"],
+        );
+        assert!(!scrubbed.contains("123456789012345678901234567890123456"));
+        assert!(!scrubbed.contains("<PLAYER>_"));
+        assert!(!scrubbed.contains("abc.def.ghi"));
+        assert!(scrubbed.contains("token=<REDACTED>"));
+        assert!(scrubbed.contains("Bearer   <REDACTED>"));
     }
 }

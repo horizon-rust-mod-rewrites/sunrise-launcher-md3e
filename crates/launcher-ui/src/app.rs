@@ -100,6 +100,7 @@ pub struct LauncherApp {
     pub is_uploading_log: bool,
     pub is_preparing: bool,
     pub is_installing_mod: bool,
+    pub is_duplicating_instance: bool,
     pub is_checking_launcher_update: bool,
     pub is_updating_launcher: bool,
     pub available_launcher_update: Option<launcher_core::self_update::LauncherUpdateInfo>,
@@ -184,6 +185,7 @@ impl LauncherApp {
             is_uploading_log: false,
             is_preparing: false,
             is_installing_mod: false,
+            is_duplicating_instance: false,
             is_checking_launcher_update: false,
             is_updating_launcher: false,
             available_launcher_update: None,
@@ -523,6 +525,86 @@ impl LauncherApp {
                         let _ = this.update(cx, |app, cx| {
                             app.is_downloading = false;
                             app.set_status("Download worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_background_instance_duplicate(
+        &mut self,
+        instance_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_duplicating_instance {
+            self.set_status("An instance duplication is already in progress...", cx);
+            return;
+        }
+        let (src_name, src_dir, dup) = match self.service.prepare_instance_duplicate(&instance_id) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.set_status(format!("Duplicate failed: {e}"), cx);
+                return;
+            }
+        };
+        let dst_dir = dup.game_dir.clone();
+        let dst_dir_worker = dst_dir.clone();
+        self.is_duplicating_instance = true;
+        self.set_status(format!("Duplicating '{}' in background...", src_name), cx);
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let res = LauncherService::copy_instance_files(&src_dir, &dst_dir_worker)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+
+        let mut pending_dup = Some(dup);
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(copy_res) => {
+                        let dup = pending_dup.take();
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_duplicating_instance = false;
+                            match (copy_res, dup) {
+                                (Ok(()), Some(dup)) => match app.service.commit_duplicated_instance(&src_name, dup) {
+                                    Ok(committed) => {
+                                        app.mods_page = 0;
+                                        app.live_modrinth_results.clear();
+                                        app.last_native_check = None;
+                                        app.refresh_worlds_cache();
+                                        app.refresh_installed_mods_cache();
+                                        app.refresh_storage_cache();
+                                        app.set_status(
+                                            format!("Duplicated instance as '{}'.", committed.name),
+                                            cx,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let _ = std::fs::remove_dir_all(&dst_dir);
+                                        app.set_status(format!("Duplicate failed: {e}"), cx);
+                                    }
+                                },
+                                (Err(e), _) => app.set_status(format!("Duplicate failed: {e}"), cx),
+                                (Ok(()), None) => app.set_status("Duplicate failed: missing staged metadata.", cx),
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_duplicating_instance = false;
+                            let _ = std::fs::remove_dir_all(&dst_dir);
+                            app.set_status("Instance duplication worker exited unexpectedly.", cx);
                         });
                         break;
                     }

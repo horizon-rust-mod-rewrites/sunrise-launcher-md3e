@@ -54,7 +54,12 @@ pub fn clean_user_path(raw: &str) -> PathBuf {
             .strip_prefix("~/")
             .or_else(|| trimmed.strip_prefix("~\\"))
         {
-            return home.join(rest);
+            let normalized = rest.trim_start_matches(['/', '\\']);
+            return if normalized.is_empty() {
+                home
+            } else {
+                home.join(normalized)
+            };
         }
     }
     PathBuf::from(trimmed)
@@ -1688,6 +1693,10 @@ mod tests {
             clean_user_path("'/tmp/test'"),
             PathBuf::from("/tmp/test")
         );
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(clean_user_path("~//skins/a.png"), home.join("skins/a.png"));
+            assert_eq!(clean_user_path("~///"), home);
+        }
     }
 
     #[test]

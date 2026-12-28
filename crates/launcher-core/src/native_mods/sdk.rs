@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 use xz4rust::{XzDecoder, XzReader};
 
 pub const SDK_INDEX_NAME: &str = "sdk.json";
+const SDK_BASE_CACHE_NAME: &str = "sdk-base.json";
 pub const SURFACE_NAME: &str = "surface.json";
 pub const BUILD_DATA_ARCHIVE: &str = "build-data.tar.xz";
 pub const SUNRISE_SDK_RELEASES: &str = "https://github.com/sunrise-org/sunrise/releases/download";
@@ -31,7 +32,7 @@ pub fn is_valid_commit(s: &str) -> bool {
     is_valid_commit_sha(s)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SdkBase {
     Https(String),
     Dir(PathBuf),
@@ -546,15 +547,31 @@ pub fn fetch_sdk_index(data_root: &Path, engine: &EngineId, commit: &str) -> Res
         .join(sanitize_path_segment(engine.as_str()))
         .join(commit);
     let kept_path = dir.join(SDK_INDEX_NAME);
+    let base_cache_path = dir.join(SDK_BASE_CACHE_NAME);
+    let has_env_override = std::env::var(SdkBase::override_var_for_engine(engine))
+        .ok()
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
 
     if let Ok(bytes) = std::fs::read(&kept_path)
         && let Ok(index) = parse_and_validate_sdk_index(&bytes, Some(commit))
     {
+        let cached_base = if has_env_override {
+            None
+        } else {
+            std::fs::read(&base_cache_path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<SdkBase>(&raw).ok())
+                .filter(|b| match b {
+                    SdkBase::Https(url) => verify_safe_url(url).is_ok(),
+                    SdkBase::Dir(_) => true,
+                })
+        };
         return Ok(CachedSdk {
             index,
             sha256: sha256_bytes(&bytes),
             dir,
-            base: default_base,
+            base: cached_base.unwrap_or(default_base),
             engine: engine.clone(),
         });
     }
@@ -576,6 +593,9 @@ pub fn fetch_sdk_index(data_root: &Path, engine: &EngineId, commit: &str) -> Res
         }
         let index = parse_and_validate_sdk_index(&bytes, Some(commit))?;
         write_atomic(&kept_path, &bytes)?;
+        if let Ok(base_bytes) = serde_json::to_vec(&base) {
+            let _ = write_atomic(&base_cache_path, &base_bytes);
+        }
 
         return Ok(CachedSdk {
             index,
@@ -1337,4 +1357,28 @@ mod tests {
         );
         assert_eq!(candidate_release_tags("nightly"), vec!["nightly"]);
     }
+    #[test]
+    fn fetch_sdk_index_cache_hit_restores_recorded_base() {
+        let root = std::env::temp_dir().join(format!("sunrise-sdk-base-{}", uuid::Uuid::new_v4()));
+        let commit = "a".repeat(40);
+        let engine = EngineId::new("horizon");
+        let cache_dir = root.join("native").join("sdk").join("horizon").join(&commit);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let sdk_json = format!(
+            r#"{{"schema":1,"package_format":6,"build":{{"commit":"{commit}","game":"26.4.1","date":"2026-12-27"}},"toolchain":{{"rust":"1.94.0"}},"mixins":{{"rev":"{commit}","patch":""}},"assets":{{}}}}"#
+        );
+        std::fs::write(cache_dir.join(SDK_INDEX_NAME), sdk_json.as_bytes()).unwrap();
+        let mirror = SdkBase::Https(HORIZON_GITHUB_SDK_RELEASES.to_string());
+        std::fs::write(
+            cache_dir.join(SDK_BASE_CACHE_NAME),
+            serde_json::to_vec(&mirror).unwrap(),
+        )
+        .unwrap();
+
+        let cached = fetch_sdk_index(&root, &engine, &commit).unwrap();
+        assert_eq!(cached.base, mirror);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

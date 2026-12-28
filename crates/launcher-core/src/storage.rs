@@ -46,6 +46,11 @@ impl DataLocation {
     }
 
     pub fn relocate_to(&mut self, new_root: &Path) -> Result<()> {
+        let pointer = Self::pointer_file();
+        self.relocate_to_with_pointer(new_root, &pointer)
+    }
+
+    pub fn relocate_to_with_pointer(&mut self, new_root: &Path, pointer: &Path) -> Result<()> {
         let current_norm = normalize_against_existing(&self.root_dir);
         let dest_norm = normalize_against_existing(new_root);
         if dest_norm == current_norm || dest_norm.starts_with(&current_norm) {
@@ -63,7 +68,6 @@ impl DataLocation {
             copy_recursive(&self.root_dir, new_root)?;
         }
         self.root_dir = new_root.to_path_buf();
-        let pointer = Self::pointer_file();
         if let Some(parent) = pointer.parent() {
             std::fs::create_dir_all(parent)?;
         }

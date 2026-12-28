@@ -632,18 +632,23 @@ impl LauncherService {
             .builds
             .builds
             .iter()
-            .find(|b| {
+            .filter(|b| {
                 b.engine == srv.engine
                     && b.channel == preferred_channel
                     && b.installed
                     && b.binary_path.as_ref().is_some_and(|p| p.is_file())
             })
+            .max_by_key(|b| b.published_at)
             .or_else(|| {
-                self.builds.builds.iter().find(|b| {
-                    b.engine == srv.engine
-                        && b.installed
-                        && b.binary_path.as_ref().is_some_and(|p| p.is_file())
-                })
+                self.builds
+                    .builds
+                    .iter()
+                    .filter(|b| {
+                        b.engine == srv.engine
+                            && b.installed
+                            && b.binary_path.as_ref().is_some_and(|p| p.is_file())
+                    })
+                    .max_by_key(|b| b.published_at)
             })
             .cloned()
             .ok_or_else(|| {
@@ -945,11 +950,33 @@ impl LauncherService {
             .unwrap_or_default()
     }
 
+    /// Returns `true` if any game client or managed dedicated server is currently running.
+    pub fn has_running_processes(&self) -> bool {
+        self.active_game.is_some() || !self.active_servers.is_empty()
+    }
+
     /// Relocates the launcher data folder to `new_root` and rewrites stored absolute paths
     /// pointing inside the old root before persisting all store JSON files.
     pub fn relocate_data_folder(&mut self, new_root: &std::path::Path) -> Result<()> {
+        let pointer = DataLocation::pointer_file();
+        self.relocate_data_folder_with_pointer(new_root, &pointer)
+    }
+
+    pub fn relocate_data_folder_with_pointer(
+        &mut self,
+        new_root: &std::path::Path,
+        pointer_file: &std::path::Path,
+    ) -> Result<()> {
+        let _ = self.poll_active_game();
+        self.refresh_server_statuses();
+        if self.has_running_processes() {
+            anyhow::bail!(
+                "Cannot relocate data folder while a game client or managed server is running; stop active processes first"
+            );
+        }
         let old_root = self.location.root_dir.clone();
-        self.location.relocate_to(new_root)?;
+        self.location
+            .relocate_to_with_pointer(new_root, pointer_file)?;
         let new_root = self.location.root_dir.clone();
 
         let rewrite = |path: &mut PathBuf| {
@@ -989,9 +1016,8 @@ impl LauncherService {
         Ok(())
     }
 
-    /// Duplicates an instance's metadata (`channel`, `pinned_version`, `launch_options`, icons)
-    /// and game folder contents (skipping symlinks, `logs`, `cache`, and `backups`).
-    pub fn instance_duplicate(&mut self, id: &str) -> Result<Instance> {
+    /// Prepares metadata for duplicating an instance so file copying can run on a worker thread.
+    pub fn prepare_instance_duplicate(&self, id: &str) -> Result<(String, PathBuf, Instance)> {
         let src = self
             .instances
             .instances
@@ -1010,21 +1036,41 @@ impl LauncherService {
         dup.icon_color_hex = src.icon_color_hex.clone();
         dup.icon_symbol = src.icon_symbol.clone();
         dup.launch_options = src.launch_options.clone();
+        Ok((src.name, src.game_dir, dup))
+    }
 
-        std::fs::create_dir_all(&dup.game_dir)?;
-        if src.game_dir.is_dir() {
-            copy_instance_dir_filtered(&src.game_dir, &dup.game_dir)?;
+    /// Copies instance files (skipping root-level `logs`, `cache`, `backups`, and symlinks),
+    /// removing `dst_dir` if copying fails so no partial orphaned directory is left behind.
+    pub fn copy_instance_files(src_dir: &std::path::Path, dst_dir: &std::path::Path) -> Result<()> {
+        std::fs::create_dir_all(dst_dir)?;
+        if src_dir.is_dir()
+            && let Err(err) = copy_instance_dir_filtered(src_dir, dst_dir)
+        {
+            let _ = std::fs::remove_dir_all(dst_dir);
+            return Err(err);
         }
+        Ok(())
+    }
 
+    /// Registers a prepared and copied duplicate instance and persists stores.
+    pub fn commit_duplicated_instance(&mut self, src_name: &str, dup: Instance) -> Result<Instance> {
         self.instances.selected_instance_id = Some(dup.id.clone());
         self.instances.instances.push(dup.clone());
         self.save_all()?;
         self.log(
             LogLevel::Info,
             "instances",
-            format!("Duplicated '{}' -> '{}'", src.name, dup.name),
+            format!("Duplicated '{}' -> '{}'", src_name, dup.name),
         );
         Ok(dup)
+    }
+
+    /// Duplicates an instance's metadata (`channel`, `pinned_version`, `launch_options`, icons)
+    /// and game folder contents (skipping symlinks and root-level `logs`, `cache`, and `backups`).
+    pub fn instance_duplicate(&mut self, id: &str) -> Result<Instance> {
+        let (src_name, src_dir, dup) = self.prepare_instance_duplicate(id)?;
+        Self::copy_instance_files(&src_dir, &dup.game_dir)?;
+        self.commit_duplicated_instance(&src_name, dup)
     }
 
     pub fn instance_delete(&mut self, id: &str) -> Result<()> {
@@ -1139,12 +1185,20 @@ impl LauncherService {
 }
 
 fn copy_instance_dir_filtered(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    copy_instance_dir_filtered_at_depth(src, dst, 0)
+}
+
+fn copy_instance_dir_filtered_at_depth(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    depth: usize,
+) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if matches!(name_str.as_ref(), "logs" | "cache" | "backups") {
+        if depth == 0 && matches!(name_str.as_ref(), "logs" | "cache" | "backups") {
             continue;
         }
         let p = entry.path();
@@ -1154,7 +1208,7 @@ fn copy_instance_dir_filtered(src: &std::path::Path, dst: &std::path::Path) -> R
         }
         let out = dst.join(&name);
         if meta.is_dir() {
-            copy_instance_dir_filtered(&p, &out)?;
+            copy_instance_dir_filtered_at_depth(&p, &out, depth + 1)?;
         } else if meta.is_file() {
             std::fs::copy(&p, &out)?;
         }
@@ -1538,7 +1592,13 @@ mod tests {
             active_servers: HashMap::new(),
         };
 
-        service.relocate_data_folder(&new_root).unwrap();
+        let pointer_file = std::env::temp_dir().join(format!(
+            "sunrise-reloc-pointer-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        service
+            .relocate_data_folder_with_pointer(&new_root, &pointer_file)
+            .unwrap();
         let expected_root = service.location.root_dir.clone();
         assert!(service.instances.instances[0].game_dir.starts_with(&expected_root));
         assert!(service.servers.servers[0].server_dir.starts_with(&expected_root));
@@ -1550,6 +1610,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(expected_root.join("instances.json")).unwrap()).unwrap();
         assert!(persisted.instances[0].game_dir.starts_with(&expected_root));
 
+        let _ = std::fs::remove_file(&pointer_file);
         let _ = std::fs::remove_dir_all(&old_root);
         let _ = std::fs::remove_dir_all(&new_root);
     }
@@ -1563,6 +1624,8 @@ mod tests {
         src.launch_options.env_vars.insert("FOO".into(), "BAR".into());
         src.launch_options.linux_tools.mangohud = true;
         std::fs::create_dir_all(src.game_dir.join("logs")).unwrap();
+        std::fs::create_dir_all(src.game_dir.join("saves/cache")).unwrap();
+        std::fs::write(src.game_dir.join("saves/cache/level.dat"), b"world").unwrap();
         std::fs::create_dir_all(src.game_dir.join("cache")).unwrap();
         std::fs::create_dir_all(src.game_dir.join("saves/w1")).unwrap();
         std::fs::write(src.game_dir.join("options.txt"), b"fov:100").unwrap();
@@ -1600,6 +1663,7 @@ mod tests {
         assert_eq!(std::fs::read(dup.game_dir.join("options.txt")).unwrap(), b"fov:100");
         assert_eq!(std::fs::read(dup.game_dir.join("saves/w1/level.dat")).unwrap(), b"world");
         assert!(!dup.game_dir.join("logs").exists());
+        assert!(dup.game_dir.join("saves/cache/level.dat").is_file());
         assert!(!dup.game_dir.join("cache").exists());
 
         let _ = std::fs::remove_dir_all(&root);

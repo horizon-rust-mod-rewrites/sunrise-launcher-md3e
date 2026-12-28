@@ -8,7 +8,7 @@ use launcher_core::mods::{
     ModEntry, ModKind, toggle_installed_mod, toggle_installed_mod_for_instance,
 };
 use launcher_core::native_mods::{ModCheckVerdict, NativeModStatus};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub const MODS_PAGE_SIZE: usize = 12;
@@ -604,11 +604,13 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
             )
         })
         .child({
-            let installed_ids: HashSet<String> = app
-                .cached_installed_mods
-                .iter()
-                .map(|m| m.id.to_ascii_lowercase())
-                .collect();
+            let mut installed_by_key: HashMap<(ModKind, String), Vec<&ModEntry>> = HashMap::new();
+            for inst_mod in &app.cached_installed_mods {
+                installed_by_key
+                    .entry((inst_mod.kind, inst_mod.id.to_ascii_lowercase()))
+                    .or_default()
+                    .push(inst_mod);
+            }
             div().flex().flex_col().gap(rem(0.75)).children(
                 page_entries.into_iter().zip(page_icons).enumerate().map(
                     |(idx, (m, icon_path))| {
@@ -617,8 +619,36 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                         let mod_for_hash = m.clone();
                         let mod_for_vt = m.clone();
                         let installed_path_opt = m.installed_path.clone();
-                        let already_installed = installed_path_opt.is_none()
-                            && installed_ids.contains(&m.id.to_ascii_lowercase());
+                        let matched_installed = if installed_path_opt.is_none() {
+                            installed_by_key.get(&(m.kind, m.id.to_ascii_lowercase()))
+                        } else {
+                            None
+                        };
+                        let same_release_installed = matched_installed.is_some_and(|entries| {
+                            entries.iter().any(|inst| {
+                                if let (Some(a), Some(b)) =
+                                    (inst.sha256.as_deref(), m.sha256.as_deref())
+                                {
+                                    return a.eq_ignore_ascii_case(b);
+                                }
+                                let inst_ver = inst.version.trim();
+                                let reg_ver = m.version.trim();
+                                let inst_known = !inst_ver.is_empty()
+                                    && !inst_ver.eq_ignore_ascii_case("local")
+                                    && !inst_ver.eq_ignore_ascii_case("unknown");
+                                let reg_known = !reg_ver.is_empty()
+                                    && !reg_ver.eq_ignore_ascii_case("local")
+                                    && !reg_ver.eq_ignore_ascii_case("unknown");
+                                if inst_known && reg_known {
+                                    inst_ver.eq_ignore_ascii_case(reg_ver)
+                                } else {
+                                    true
+                                }
+                            })
+                        });
+                        let already_installed = same_release_installed;
+                        let update_installed =
+                            matched_installed.is_some() && !same_release_installed;
                         let is_installable = m.download_url.as_deref().is_some_and(|u| {
                             (m.source == "Modrinth" && u.starts_with("https://modrinth.com/"))
                                 || launcher_core::net::filename_from_url(u).contains('.')
@@ -791,6 +821,8 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                             ))
                                                             .child(if app.is_installing_mod {
                                                                 "Installing..."
+                                                            } else if update_installed {
+                                                                "Update"
                                                             } else {
                                                                 "Install"
                                                             }),

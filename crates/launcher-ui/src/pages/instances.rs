@@ -228,26 +228,19 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .child(
                                 MaterialButton::new("inst-dup-btn")
                                     .variant(ButtonVariant::Outlined)
-                                    .disabled(selected_instance.is_none())
+                                    .disabled(
+                                        selected_instance.is_none() || app.is_duplicating_instance,
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(src) = this.service.selected_instance().cloned() {
-                                            match this.service.instance_duplicate(&src.id) {
-                                                Ok(dup) => {
-                                                    this.mods_page = 0;
-                                                    this.live_modrinth_results.clear();
-                                                    this.last_native_check = None;
-                                                    this.refresh_worlds_cache();
-                                                    this.refresh_installed_mods_cache();
-                                                    this.set_status(
-                                                        format!("Duplicated instance as '{}'.", dup.name),
-                                                        cx,
-                                                    );
-                                                }
-                                                Err(e) => this.set_status(format!("Duplicate failed: {e}"), cx),
-                                            }
+                                            this.start_background_instance_duplicate(src.id, cx);
                                         }
                                     }))
-                                    .child("Duplicate"),
+                                    .child(if app.is_duplicating_instance {
+                                        "Duplicating..."
+                                    } else {
+                                        "Duplicate"
+                                    }),
                             )
                             .child(
                                 MaterialButton::new("inst-export-btn")

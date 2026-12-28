@@ -5,7 +5,7 @@
 //! unpacked `runtime/` and `api/` SDK slices and load via `native-mods.json` with a 4-token
 //! identity (`"<commit> <id> <version> <rust>"`).
 
-use super::package::{ModSide, NativeModBundle, stage_bundle_to};
+use super::package::{ModSide, NativeModBundle, stage_bundle_to, validate_safe_relative_path};
 use super::sdk::{CachedSdk, SdkPackagePaths, ensure_surface_file};
 use super::tool::{
     BlameKind, BuildBlame, BuiltArtifact, CONTRACT, CheckRoute, CheckVerdict, CheckedMod,
@@ -68,6 +68,12 @@ struct SdkDepUse {
 }
 
 #[derive(Clone, Debug)]
+struct ModDepUse {
+    alias: String,
+    package: String,
+}
+
+#[derive(Clone, Debug)]
 struct ParsedProject<'a> {
     bundle: &'a NativeModBundle,
     cargo: toml::Table,
@@ -75,6 +81,7 @@ struct ParsedProject<'a> {
     edition: String,
     lib_rel: String,
     sdk_deps: Vec<SdkDepUse>,
+    mod_deps: Vec<ModDepUse>,
 }
 
 fn push_log(console: &Arc<Mutex<LogBuffer>>, level: LogLevel, msg: impl Into<String>) {
@@ -204,102 +211,310 @@ fn has_sdk_feature_override(cargo: &toml::Table) -> bool {
     false
 }
 
-/// Strips `//` line comments and `/* ... */` block comments (respecting basic nesting)
-/// so crate-attribute checks do not trigger on documentation comments.
-fn strip_rust_comments(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let chars: Vec<char> = source.chars().collect();
-    let mut i = 0;
-    let mut block_depth = 0usize;
-    let mut in_string = false;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        if block_depth > 0 {
-            if c == '/' && next == Some('*') {
-                block_depth += 1;
-                i += 2;
-            } else if c == '*' && next == Some('/') {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                if c == '\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if in_string {
-            out.push(c);
-            if c == '\\' && i + 1 < chars.len() {
-                out.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '/' && next == Some('/') {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '/' && next == Some('*') {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-        }
-        out.push(c);
-        i += 1;
+/// Advances `i` past a Rust comment, string literal, raw string literal, or char literal if
+/// one starts at `bytes[i]`. Returns `true` if a token was consumed.
+fn skip_rust_non_code(bytes: &[u8], i: &mut usize) -> bool {
+    let n = bytes.len();
+    if *i >= n {
+        return false;
     }
-    out
-}
+    let b = bytes[*i];
+    let next = bytes.get(*i + 1).copied();
 
-/// Checks whether the crate root contains `#![forbid(... unsafe_code ...)]` (including `cfg_attr`).
-pub fn source_forbids_unsafe(source: &str) -> bool {
-    let cleaned = strip_rust_comments(source);
-    let mut rest = cleaned.as_str();
-    while let Some(idx) = rest.find("#!") {
-        let after_bang = rest[idx + 2..].trim_start();
-        if let Some(after_open) = after_bang.strip_prefix('[') {
-            let mut depth = 1usize;
-            let mut end_idx = None;
-            for (pos, ch) in after_open.char_indices() {
-                match ch {
-                    '[' => depth += 1,
-                    ']' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end_idx = Some(pos);
-                            break;
+    // Line comment: // ...
+    if b == b'/' && next == Some(b'/') {
+        *i += 2;
+        while *i < n && bytes[*i] != b'\n' {
+            *i += 1;
+        }
+        return true;
+    }
+    // Nested block comment: /* ... */
+    if b == b'/' && next == Some(b'*') {
+        *i += 2;
+        let mut depth = 1usize;
+        while *i < n && depth > 0 {
+            if bytes[*i] == b'/' && bytes.get(*i + 1) == Some(&b'*') {
+                depth += 1;
+                *i += 2;
+            } else if bytes[*i] == b'*' && bytes.get(*i + 1) == Some(&b'/') {
+                depth -= 1;
+                *i += 2;
+            } else {
+                *i += 1;
+            }
+        }
+        return true;
+    }
+    // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+    let raw_r_pos = if b == b'r' {
+        Some(*i)
+    } else if matches!(b, b'b' | b'c') && next == Some(b'r') {
+        Some(*i + 1)
+    } else {
+        None
+    };
+    if let Some(r_pos) = raw_r_pos {
+        let prev_is_ident = *i > 0 && (bytes[*i - 1].is_ascii_alphanumeric() || bytes[*i - 1] == b'_');
+        if !prev_is_ident {
+            let mut j = r_pos + 1;
+            let mut hashes = 0usize;
+            while j < n && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && bytes[j] == b'"' {
+                j += 1;
+                while j < n {
+                    if bytes[j] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes && j + 1 + matched < n && bytes[j + 1 + matched] == b'#' {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            *i = j + 1 + hashes;
+                            return true;
                         }
                     }
-                    _ => {}
+                    j += 1;
                 }
-            }
-            if let Some(end) = end_idx {
-                let compact: String = after_open[..end]
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                if compact.contains("forbid(") && compact.contains("unsafe_code") {
-                    return true;
-                }
-                rest = &after_open[end + 1..];
-                continue;
+                *i = n;
+                return true;
             }
         }
-        rest = &rest[idx + 2..];
+    }
+    // Normal / byte / c-string literal: "...", b"...", c"..."
+    let str_quote_pos = if b == b'"' {
+        Some(*i)
+    } else if matches!(b, b'b' | b'c') && next == Some(b'"') {
+        let prev_is_ident = *i > 0 && (bytes[*i - 1].is_ascii_alphanumeric() || bytes[*i - 1] == b'_');
+        if prev_is_ident { None } else { Some(*i + 1) }
+    } else {
+        None
+    };
+    if let Some(q_pos) = str_quote_pos {
+        let mut j = q_pos + 1;
+        while j < n {
+            if bytes[j] == b'\\' {
+                j = (j + 2).min(n);
+                continue;
+            }
+            if bytes[j] == b'"' {
+                *i = j + 1;
+                return true;
+            }
+            j += 1;
+        }
+        *i = n;
+        return true;
+    }
+    // Char or byte-char literal: 'a', '\'', b'x' (avoiding lifetimes like 'a)
+    let char_quote_pos = if b == b'\'' {
+        Some(*i)
+    } else if b == b'b' && next == Some(b'\'') {
+        let prev_is_ident = *i > 0 && (bytes[*i - 1].is_ascii_alphanumeric() || bytes[*i - 1] == b'_');
+        if prev_is_ident { None } else { Some(*i + 1) }
+    } else {
+        None
+    };
+    if let Some(q_pos) = char_quote_pos {
+        if q_pos + 1 < n && bytes[q_pos + 1] == b'\\' {
+            // Escaped char literal such as '\'', '\n', '\x7f', '\u{...}'
+            let mut j = q_pos + 2;
+            while j < n && bytes[j] != b'\'' && bytes[j] != b'\n' && j - q_pos <= 12 {
+                j += 1;
+            }
+            if j < n && bytes[j] == b'\'' {
+                *i = j + 1;
+                return true;
+            }
+        } else if q_pos + 2 < n && bytes[q_pos + 1] != b'\'' && bytes[q_pos + 1] != b'\n' {
+            // Single UTF-8 scalar followed immediately by closing quote
+            let tail = &bytes[q_pos + 1..];
+            if let Ok(s) = std::str::from_utf8(tail)
+                && let Some(ch) = s.chars().next()
+            {
+                let close_pos = q_pos + 1 + ch.len_utf8();
+                if close_pos < n && bytes[close_pos] == b'\'' {
+                    *i = close_pos + 1;
+                    return true;
+                }
+            }
+        }
     }
     false
+}
+
+/// Checks in a single O(n) pass whether the crate root contains an actual inner crate attribute
+/// `#![forbid(... unsafe_code ...)]` (including `cfg_attr`), ignoring comments and string literals.
+pub fn source_forbids_unsafe(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        if skip_rust_non_code(bytes, &mut i) {
+            continue;
+        }
+        if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'!') {
+            i += 2;
+            // Skip whitespace and comments between `#!` and `[`.
+            while i < n {
+                if bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                } else if (bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')))
+                    && skip_rust_non_code(bytes, &mut i)
+                {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if i < n && bytes[i] == b'[' {
+                i += 1;
+                let mut depth = 1usize;
+                let mut compact = String::new();
+                while i < n && depth > 0 {
+                    if skip_rust_non_code(bytes, &mut i) {
+                        continue;
+                    }
+                    let ch_byte = bytes[i];
+                    if ch_byte == b'[' {
+                        depth += 1;
+                        compact.push('[');
+                        i += 1;
+                    } else if ch_byte == b']' {
+                        depth -= 1;
+                        if depth > 0 {
+                            compact.push(']');
+                        }
+                        i += 1;
+                    } else if ch_byte.is_ascii_whitespace() {
+                        i += 1;
+                    } else if ch_byte.is_ascii() {
+                        compact.push(ch_byte as char);
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth == 0
+                    && compact.contains("forbid(")
+                    && compact.contains("unsafe_code")
+                {
+                    return true;
+                }
+                continue;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn normalize_and_validate_lib_rel(raw: &str, bundle: &NativeModBundle) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "Invalid [lib].path '{}' in '{}': path cannot be empty",
+            raw,
+            bundle.manifest.id
+        );
+    }
+    let normalized = trimmed
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    let key = validate_safe_relative_path(&normalized).with_context(|| {
+        format!(
+            "Invalid [lib].path '{}' in '{}': must stay inside the mod bundle",
+            raw, bundle.manifest.id
+        )
+    })?;
+    if !bundle.files.contains_key(&key) {
+        bail!(
+            "Missing crate root '{}' in mod bundle '{}'",
+            key,
+            bundle.manifest.id
+        );
+    }
+    Ok(key)
+}
+
+fn apply_cargo_pkg_env(
+    cmd: &mut std::process::Command,
+    project: &ParsedProject<'_>,
+    staged_dir: &Path,
+) {
+    // Scrub any inherited Cargo package metadata from the launcher process.
+    for (k, _) in std::env::vars_os() {
+        if let Some(s) = k.to_str()
+            && (s.starts_with("CARGO_PKG_")
+                || matches!(
+                    s,
+                    "CARGO_CRATE_NAME"
+                        | "CARGO_BIN_NAME"
+                        | "CARGO_MANIFEST_DIR"
+                        | "CARGO_MANIFEST_PATH"
+                        | "CARGO_PRIMARY_PACKAGE"
+                        | "CARGO_TARGET_TMPDIR"
+                ))
+        {
+            cmd.env_remove(s);
+        }
+    }
+
+    let pkg = project.cargo.get("package").and_then(toml::Value::as_table);
+    let pkg_name = pkg
+        .and_then(|p| p.get("name"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(&project.bundle.manifest.id);
+    let pkg_version = pkg
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(&project.bundle.manifest.version);
+    let no_build = pkg_version.split('+').next().unwrap_or(pkg_version);
+    let (core_ver, pre) = match no_build.split_once('-') {
+        Some((c, p)) => (c, p),
+        None => (no_build, ""),
+    };
+    let mut parts = core_ver.split('.');
+    let major = parts.next().unwrap_or("");
+    let minor = parts.next().unwrap_or("");
+    let patch = parts.next().unwrap_or("");
+
+    let authors = pkg
+        .and_then(|p| p.get("authors"))
+        .and_then(toml::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+        .unwrap_or_default();
+    let str_field = |k: &str| {
+        pkg.and_then(|p| p.get(k))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+    };
+
+    cmd.env("CARGO_PKG_NAME", pkg_name)
+        .env("CARGO_PKG_VERSION", pkg_version)
+        .env("CARGO_PKG_VERSION_MAJOR", major)
+        .env("CARGO_PKG_VERSION_MINOR", minor)
+        .env("CARGO_PKG_VERSION_PATCH", patch)
+        .env("CARGO_PKG_VERSION_PRE", pre)
+        .env("CARGO_PKG_AUTHORS", authors)
+        .env("CARGO_PKG_DESCRIPTION", str_field("description"))
+        .env("CARGO_PKG_HOMEPAGE", str_field("homepage"))
+        .env("CARGO_PKG_REPOSITORY", str_field("repository"))
+        .env("CARGO_PKG_LICENSE", str_field("license"))
+        .env("CARGO_PKG_LICENSE_FILE", str_field("license-file"))
+        .env("CARGO_PKG_RUST_VERSION", str_field("rust-version"))
+        .env("CARGO_CRATE_NAME", &project.crate_name)
+        .env("CARGO_MANIFEST_DIR", staged_dir)
+        .env("CARGO_MANIFEST_PATH", staged_dir.join("Cargo.toml"));
 }
 
 fn parse_project<'a>(bundle: &'a NativeModBundle) -> Result<ParsedProject<'a>> {
@@ -317,20 +532,24 @@ fn parse_project<'a>(bundle: &'a NativeModBundle) -> Result<ParsedProject<'a>> {
         .and_then(toml::Value::as_str)
         .unwrap_or("2015")
         .to_string();
-    let lib_rel = lib_tbl
+    let raw_lib_rel = lib_tbl
         .and_then(|l| l.get("path"))
         .and_then(toml::Value::as_str)
-        .unwrap_or("src/lib.rs")
-        .to_string();
+        .unwrap_or("src/lib.rs");
+    let lib_rel = normalize_and_validate_lib_rel(raw_lib_rel, bundle)?;
 
     let mut sdk_deps = Vec::new();
+    let mut mod_deps = Vec::new();
     for deps in dependency_tables(&cargo) {
         for (key, val) in deps {
             let pkg = dep_package_name(key, val);
+            let alias = key.replace('-', "_");
             if let Some(library) = sdk_library_name(pkg) {
-                sdk_deps.push(SdkDepUse {
-                    alias: key.replace('-', "_"),
-                    library,
+                sdk_deps.push(SdkDepUse { alias, library });
+            } else {
+                mod_deps.push(ModDepUse {
+                    alias,
+                    package: pkg.to_string(),
                 });
             }
         }
@@ -343,6 +562,7 @@ fn parse_project<'a>(bundle: &'a NativeModBundle) -> Result<ParsedProject<'a>> {
         edition,
         lib_rel,
         sdk_deps,
+        mod_deps,
     })
 }
 
@@ -927,9 +1147,17 @@ pub fn build_horizon_api_mods(
         stage_bundle_to(project.bundle, &staged_dir, None)
             .map_err(|e| tool_err(e.to_string(), Some(id)))?;
 
-        let source_path = staged_dir.join(&project.lib_rel);
+        let safe_lib_rel = normalize_and_validate_lib_rel(&project.lib_rel, project.bundle)
+            .map_err(|e| tool_err(e.to_string(), Some(id)))?;
+        let source_path = staged_dir.join(&safe_lib_rel);
+        if !source_path.starts_with(&staged_dir) {
+            return Err(tool_err(
+                format!("{id}: crate root '{}' escapes staging directory", safe_lib_rel),
+                Some(id),
+            ));
+        }
         let mut root_src = std::fs::read_to_string(&source_path)
-            .with_context(|| format!("Missing crate root '{}' for mod '{id}'", project.lib_rel))
+            .with_context(|| format!("Missing crate root '{}' for mod '{id}'", safe_lib_rel))
             .map_err(|e| tool_err(e.to_string(), Some(id)))?;
         if source_forbids_unsafe(&root_src) {
             return Err(tool_err(
@@ -956,6 +1184,7 @@ pub fn build_horizon_api_mods(
             .map_err(|e| tool_err(e.to_string(), Some(id)))?;
 
         let mut cmd = toolchain.configure_command(&toolchain.rustc(), cargo_home, tmp_dir);
+        apply_cargo_pkg_env(&mut cmd, project, &staged_dir);
         cmd.args([
             "--edition",
             &project.edition,
@@ -998,11 +1227,24 @@ pub fn build_horizon_api_mods(
 
         for dep in &project.bundle.manifest.dependencies {
             if let Some(dep_path) = compiled_dylibs.get(dep.id.as_str()) {
-                cmd.arg("--extern").arg(format!(
-                    "{}={}",
-                    dep.id.replace('-', "_"),
-                    dep_path.display()
-                ));
+                let dep_norm = dep.id.replace('-', "_");
+                let mut aliases: BTreeSet<String> = project
+                    .mod_deps
+                    .iter()
+                    .filter(|md| {
+                        md.package == dep.id
+                            || md.package.replace('-', "_") == dep_norm
+                            || md.alias == dep_norm
+                    })
+                    .map(|md| md.alias.clone())
+                    .collect();
+                if aliases.is_empty() {
+                    aliases.insert(dep_norm);
+                }
+                for alias in aliases {
+                    cmd.arg("--extern")
+                        .arg(format!("{alias}={}", dep_path.display()));
+                }
                 if dep.optional {
                     cmd.arg("--cfg")
                         .arg(format!("feature=\"{}\"", dep.id));
@@ -1348,4 +1590,33 @@ mod tests {
         assert!(source_forbids_unsafe("#![forbid(unsafe_code)]\npub fn x() {}"));
         assert!(source_forbids_unsafe("#![cfg_attr(not(test), forbid(unsafe_code))]\npub fn x() {}"));
     }
+    #[test]
+    fn source_forbids_unsafe_ignores_strings_and_stays_linear() {
+        assert!(!source_forbids_unsafe(
+            "pub const DOC: &str = \"#![forbid(unsafe_code)]\";"
+        ));
+        assert!(!source_forbids_unsafe(
+            "pub const RAW: &str = r##\"#![forbid(unsafe_code)]\"##;"
+        ));
+        assert!(source_forbids_unsafe("#![forbid(unsafe_code)]\npub fn x() {}"));
+        let repeated = "#![".repeat(16_000);
+        let payload = format!("pub const S: &str = \"{repeated}\";");
+        assert!(!source_forbids_unsafe(&payload));
+        assert!(!source_forbids_unsafe(&repeated));
+    }
+
+    #[test]
+    fn normalize_and_validate_lib_rel_rejects_traversal_and_missing_files() {
+        let commit = "a".repeat(40);
+        let cargo = "[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n";
+        let bundle = mk_bundle("demo", &commit, cargo, "pub fn ok() {}", &[], vec![], false);
+        assert_eq!(
+            normalize_and_validate_lib_rel("./src/lib.rs", &bundle).unwrap(),
+            "src/lib.rs"
+        );
+        assert!(normalize_and_validate_lib_rel("/etc/passwd", &bundle).is_err());
+        assert!(normalize_and_validate_lib_rel("../outside.rs", &bundle).is_err());
+        assert!(normalize_and_validate_lib_rel("src/missing.rs", &bundle).is_err());
+    }
+
 }

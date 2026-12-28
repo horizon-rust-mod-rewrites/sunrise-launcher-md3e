@@ -327,7 +327,7 @@ mod tests {
             },
             sunrise_extras: true,
         };
-        let (env, wrapper) = opts.resolved_env_and_wrapper();
+        let (env, wrapper) = opts.resolved_env_and_wrapper_for_gpu(false);
         assert_eq!(env.get("DRI_PRIME").map(String::as_str), Some("1"));
         assert_eq!(wrapper.as_deref(), Some("gamemoderun mangohud nice -n 5"));
     }
