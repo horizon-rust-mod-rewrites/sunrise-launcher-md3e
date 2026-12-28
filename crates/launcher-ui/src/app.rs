@@ -101,6 +101,8 @@ pub struct LauncherApp {
     pub is_preparing: bool,
     pub is_installing_mod: bool,
     pub is_importing_local_mods: bool,
+    pub importing_local_mods_instance_id: Option<String>,
+    pub mod_mutation_generation: u64,
     pub external_drag_count: Option<usize>,
     pub is_duplicating_instance: bool,
     pub is_checking_launcher_update: bool,
@@ -188,6 +190,8 @@ impl LauncherApp {
             is_preparing: false,
             is_installing_mod: false,
             is_importing_local_mods: false,
+            importing_local_mods_instance_id: None,
+            mod_mutation_generation: 0,
             external_drag_count: None,
             is_duplicating_instance: false,
             is_checking_launcher_update: false,
@@ -802,10 +806,31 @@ impl LauncherApp {
         }
     }
 
+    pub fn is_mod_mutation_busy(&self) -> bool {
+        self.is_importing_local_mods
+            || self.is_installing_mod
+            || self.is_building_native
+            || self.is_checking_native
+    }
+
+    pub fn bump_mod_mutation_generation(&mut self) {
+        self.mod_mutation_generation = self.mod_mutation_generation.wrapping_add(1);
+        self.last_native_check = None;
+    }
+
+    pub fn is_instance_busy_for_delete(&self, instance_id: &str) -> bool {
+        self.importing_local_mods_instance_id.as_deref() == Some(instance_id)
+            || self.is_importing_local_mods
+            || self.is_installing_mod
+            || self.is_building_native
+            || self.is_checking_native
+            || self.is_duplicating_instance
+    }
+
     pub fn start_background_native_check(&mut self, instance_id: String, cx: &mut Context<Self>) {
-        if self.is_checking_native || self.is_building_native || self.is_importing_local_mods {
+        if self.is_mod_mutation_busy() {
             self.set_status(
-                "A native check, build, or mod import is already in progress...",
+                "A native check, build, or mod operation is already in progress...",
                 cx,
             );
             return;
@@ -829,6 +854,8 @@ impl LauncherApp {
             return;
         };
 
+        let check_gen = self.mod_mutation_generation;
+        let check_inst_id = instance_id.clone();
         self.is_checking_native = true;
         self.set_status("Checking native mod compatibility in background...", cx);
 
@@ -856,6 +883,18 @@ impl LauncherApp {
                             app.is_checking_native = false;
                             match result {
                                 Ok(report) => {
+                                    let is_fresh = app.mod_mutation_generation == check_gen
+                                        && app
+                                            .service
+                                            .selected_instance()
+                                            .is_some_and(|i| i.id == check_inst_id);
+                                    if !is_fresh {
+                                        app.set_status(
+                                            "Discarded stale native compatibility check after mods or instance changed.",
+                                            cx,
+                                        );
+                                        return;
+                                    }
                                     let usable = report
                                         .mods
                                         .iter()
@@ -1128,8 +1167,8 @@ impl LauncherApp {
 
     /// Downloads and installs a mod or pack into the selected instance on a background thread.
     pub fn start_background_mod_install(&mut self, entry: ModEntry, cx: &mut Context<Self>) {
-        if self.is_installing_mod {
-            self.set_status("A mod/pack installation is already in progress...", cx);
+        if self.is_mod_mutation_busy() {
+            self.set_status("A mod or native operation is already in progress...", cx);
             return;
         }
         let Some(instance) = self.service.selected_instance().cloned() else {
@@ -1159,7 +1198,7 @@ impl LauncherApp {
                             app.is_installing_mod = false;
                             match result {
                                 Ok(installed) => {
-                                    app.last_native_check = None;
+                                    app.bump_mod_mutation_generation();
                                     app.refresh_installed_mods_cache();
                                     app.refresh_storage_cache();
                                     app.set_status(
@@ -1208,8 +1247,8 @@ impl LauncherApp {
         if paths.is_empty() {
             return;
         }
-        if self.is_importing_local_mods || self.is_building_native {
-            self.set_status("A mod import or native build is already in progress...", cx);
+        if self.is_mod_mutation_busy() {
+            self.set_status("A mod or native operation is already in progress...", cx);
             return;
         }
         let Some(instance) = self.service.selected_instance().cloned() else {
@@ -1219,6 +1258,7 @@ impl LauncherApp {
         let preferred_kind = self.preferred_drop_mod_kind();
         let count = paths.len();
         self.is_importing_local_mods = true;
+        self.importing_local_mods_instance_id = Some(instance.id.clone());
         self.set_status(
             if count == 1 {
                 "Importing 1 item...".to_string()
@@ -1245,6 +1285,7 @@ impl LauncherApp {
                     Ok(report) => {
                         let _ = this.update(cx, |app, cx| {
                             app.is_importing_local_mods = false;
+                            app.importing_local_mods_instance_id = None;
                             for entry in &report.imported {
                                 app.service.log(
                                     LogLevel::Info,
@@ -1265,7 +1306,7 @@ impl LauncherApp {
                                 );
                             }
                             if !report.imported.is_empty() {
-                                app.last_native_check = None;
+                                app.bump_mod_mutation_generation();
                                 app.refresh_installed_mods_cache();
                                 app.refresh_storage_cache();
                                 if app.mods_tab != "installed" {
@@ -1286,6 +1327,7 @@ impl LauncherApp {
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         let _ = this.update(cx, |app, cx| {
                             app.is_importing_local_mods = false;
+                            app.importing_local_mods_instance_id = None;
                             app.set_status("Local mod import worker exited unexpectedly.", cx);
                         });
                         break;
@@ -1298,8 +1340,8 @@ impl LauncherApp {
 
     /// Opens a native OS file or folder picker for importing local mods/packs into the selected instance.
     pub fn open_mod_file_picker(&mut self, directories: bool, cx: &mut Context<Self>) {
-        if self.is_importing_local_mods || self.is_building_native {
-            self.set_status("A mod import or native build is already in progress...", cx);
+        if self.is_mod_mutation_busy() {
+            self.set_status("A mod or native operation is already in progress...", cx);
             return;
         }
         if self.service.selected_instance().is_none() {

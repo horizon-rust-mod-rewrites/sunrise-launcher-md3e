@@ -117,6 +117,7 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
         .engines
         .get(&active_engine)
         .is_some_and(|e| e.capabilities().supports_native_rust_mods);
+    let mod_busy = app.is_mod_mutation_busy();
 
     let tabs = vec![
         TabItem::new("discover", "Discover"),
@@ -443,11 +444,7 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                             MaterialButton::new("mods-browse-files-btn")
                                 .variant(ButtonVariant::Tonal)
                                 .button_size(ButtonSize::Small)
-                                .disabled(
-                                    inst_missing
-                                        || app.is_importing_local_mods
-                                        || app.is_building_native,
-                                )
+                                .disabled(inst_missing || mod_busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_mod_file_picker(false, cx);
                                 }))
@@ -457,11 +454,7 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                             MaterialButton::new("mods-browse-folder-btn")
                                 .variant(ButtonVariant::Outlined)
                                 .button_size(ButtonSize::Small)
-                                .disabled(
-                                    inst_missing
-                                        || app.is_importing_local_mods
-                                        || app.is_building_native,
-                                )
+                                .disabled(inst_missing || mod_busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_mod_file_picker(true, cx);
                                 }))
@@ -642,12 +635,15 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                     MaterialButton::new("import-local-native-mod-btn")
                                         .variant(ButtonVariant::Tonal)
                                         .button_size(ButtonSize::Small)
-                                        .disabled(
-                                            inst_missing
-                                                || app.is_building_native
-                                                || app.is_importing_local_mods,
-                                        )
+                                        .disabled(inst_missing || mod_busy)
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.is_mod_mutation_busy() {
+                                                this.set_status(
+                                                    "Wait for active mod/native operations to finish first.",
+                                                    cx,
+                                                );
+                                                return;
+                                            }
                                             let raw = this
                                                 .local_mod_path_input
                                                 .read(cx)
@@ -667,7 +663,7 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                 .import_local_native_mod_into_selected(&cleaned)
                                             {
                                                 Ok(entry) => {
-                                                    this.last_native_check = None;
+                                                    this.bump_mod_mutation_generation();
                                                     this.refresh_installed_mods_cache();
                                                     this.refresh_storage_cache();
                                                     this.set_status(
@@ -922,7 +918,7 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                             ))
                                                             .variant(ButtonVariant::Filled)
                                                             .button_size(ButtonSize::Small)
-                                                            .disabled(app.is_installing_mod)
+                                                            .disabled(mod_busy)
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     this.start_background_mod_install(
@@ -953,8 +949,16 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                             ))
                                                             .variant(ButtonVariant::Filled)
                                                             .button_size(ButtonSize::Small)
+                                                            .disabled(mod_busy)
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
+                                                                    if this.is_mod_mutation_busy() {
+                                                                        this.set_status(
+                                                                            "Wait for active mod/native operations to finish first.",
+                                                                            cx,
+                                                                        );
+                                                                        return;
+                                                                    }
                                                                     let res = if let Some(inst) =
                                                                         this.service
                                                                             .selected_instance()
@@ -972,8 +976,7 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                                     };
                                                                     match res {
                                                                         Ok(_) => {
-                                                                            this.last_native_check =
-                                                                                None;
+                                                                            this.bump_mod_mutation_generation();
                                                                             this.refresh_installed_mods_cache();
                                                                             let action =
                                                                                 if is_enabled {
@@ -1008,14 +1011,21 @@ pub fn render(app: &mut LauncherApp, cx: &mut Context<LauncherApp>) -> impl Into
                                                             ))
                                                             .variant(ButtonVariant::Outlined)
                                                             .button_size(ButtonSize::Small)
+                                                            .disabled(mod_busy)
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
+                                                                    if this.is_mod_mutation_busy() {
+                                                                        this.set_status(
+                                                                            "Wait for active mod/native operations to finish first.",
+                                                                            cx,
+                                                                        );
+                                                                        return;
+                                                                    }
                                                                     match launcher_core::mods::remove_installed_mod(
                                                                         &path_for_remove,
                                                                     ) {
                                                                         Ok(()) => {
-                                                                            this.last_native_check =
-                                                                                None;
+                                                                            this.bump_mod_mutation_generation();
                                                                             this.refresh_installed_mods_cache();
                                                                             this.refresh_storage_cache();
                                                                             this.set_status(

@@ -120,12 +120,13 @@ pub fn validate_safe_relative_path(raw: &str) -> Result<String> {
             bail!("Unsafe path segment '{seg}' in mod package: '{raw}'");
         }
         let stem = seg.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let stem_bytes = stem.as_bytes();
         let is_windows_device = matches!(
             stem.as_str(),
             "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || (stem.len() == 4
-            && matches!(&stem[..3], "COM" | "LPT")
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        ) || (stem_bytes.len() == 4
+            && matches!(&stem_bytes[..3], b"COM" | b"LPT")
+            && matches!(stem_bytes[3], b'1'..=b'9'));
         if is_windows_device {
             bail!("Reserved Windows device name '{seg}' in mod package: '{raw}'");
         }
@@ -803,5 +804,24 @@ mod tests {
         );
         let ids: Vec<&str> = out.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn validate_safe_relative_path_handles_unicode_stems_without_panicking() {
+        assert_eq!(
+            validate_safe_relative_path("data/éé.json").unwrap(),
+            "data/éé.json"
+        );
+        assert_eq!(
+            validate_safe_relative_path("data/😀.json").unwrap(),
+            "data/😀.json"
+        );
+        assert_eq!(
+            validate_safe_relative_path("data/abcd.json").unwrap(),
+            "data/abcd.json"
+        );
+        assert!(validate_safe_relative_path("COM1.txt").is_err());
+        assert!(validate_safe_relative_path("LPT9").is_err());
+        assert!(validate_safe_relative_path("CON.rs").is_err());
     }
 }

@@ -132,6 +132,8 @@ pub fn mod_list_filename(engine: &EngineId) -> &'static str {
     }
 }
 
+static MOD_LIST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 /// Updates or inserts `mod.<mod_id>:<true|false>` in `sunrise-mods.txt` / `horizon-mods.txt`
 /// while preserving unrelated settings such as `key.*` bindings.
 pub fn set_mod_enabled_in_list(
@@ -140,8 +142,15 @@ pub fn set_mod_enabled_in_list(
     mod_id: &str,
     enabled: bool,
 ) -> Result<()> {
+    let _guard = MOD_LIST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(game_dir)?;
     let list_path = game_dir.join(mod_list_filename(engine));
+    if std::fs::symlink_metadata(&list_path).is_ok_and(|m| m.is_dir()) {
+        bail!("Mod list path '{}' is a directory", list_path.display());
+    }
     let target_key = format!("mod.{mod_id}");
     let desired_line = format!("{target_key}:{}", if enabled { "true" } else { "false" });
 
@@ -167,8 +176,12 @@ pub fn set_mod_enabled_in_list(
     if !out.is_empty() {
         out.push('\n');
     }
-    std::fs::write(&list_path, out)?;
-    Ok(())
+    let part = game_dir.join(format!(".modlist-{}.part", uuid::Uuid::new_v4()));
+    if let Err(err) = std::fs::write(&part, out) {
+        let _ = std::fs::remove_file(&part);
+        return Err(err).with_context(|| format!("Failed to write '{}'", list_path.display()));
+    }
+    replace_path_safely(&part, &list_path)
 }
 
 /// Returns `true` when `sunrise-mods.txt` / `horizon-mods.txt` explicitly contains `mod.<mod_id>:false`.
@@ -405,57 +418,110 @@ fn remove_staged_path(path: &Path) {
     }
 }
 
-fn replace_path_safely(staged: &Path, dst: &Path) -> Result<()> {
-    match std::fs::rename(staged, dst) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if std::fs::symlink_metadata(dst).is_err() {
-                remove_staged_path(staged);
-                return Err(first_err.into());
+fn replace_path_with_commit<F: FnOnce() -> Result<()>>(
+    staged: &Path,
+    dst: &Path,
+    post_commit: F,
+) -> Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let backup = if std::fs::symlink_metadata(dst).is_ok() {
+        let backup_path = parent.join(format!(".backup-{}.old", uuid::Uuid::new_v4()));
+        if let Err(backup_err) = std::fs::rename(dst, &backup_path) {
+            remove_staged_path(staged);
+            return Err(backup_err).with_context(|| {
+                format!(
+                    "Failed to move existing target '{}' aside before replacing",
+                    dst.display()
+                )
+            });
+        }
+        Some(backup_path)
+    } else {
+        None
+    };
+
+    if let Err(swap_err) = std::fs::rename(staged, dst) {
+        if let Some(backup_path) = &backup {
+            let _ = std::fs::rename(backup_path, dst);
+        }
+        remove_staged_path(staged);
+        return Err(swap_err).with_context(|| {
+            format!("Failed to replace '{}' with imported item", dst.display())
+        });
+    }
+
+    match post_commit() {
+        Ok(()) => {
+            if let Some(backup_path) = &backup {
+                remove_staged_path(backup_path);
             }
-            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-            let backup = parent.join(format!(".backup-{}.old", uuid::Uuid::new_v4()));
-            if let Err(backup_err) = std::fs::rename(dst, &backup) {
-                remove_staged_path(staged);
-                return Err(backup_err).with_context(|| {
-                    format!(
-                        "Failed to move existing target '{}' aside before replacing",
-                        dst.display()
-                    )
-                });
+            Ok(())
+        }
+        Err(post_err) => {
+            remove_staged_path(dst);
+            if let Some(backup_path) = &backup {
+                let _ = std::fs::rename(backup_path, dst);
             }
-            match std::fs::rename(staged, dst) {
-                Ok(()) => {
-                    remove_staged_path(&backup);
-                    Ok(())
-                }
-                Err(swap_err) => {
-                    let _ = std::fs::rename(&backup, dst);
-                    remove_staged_path(staged);
-                    Err(swap_err).with_context(|| {
-                        format!("Failed to replace '{}' with imported item", dst.display())
-                    })
-                }
-            }
+            Err(post_err)
         }
     }
 }
 
-pub(crate) fn copy_file_safely(src: &Path, dst: &Path) -> Result<()> {
+fn replace_path_safely(staged: &Path, dst: &Path) -> Result<()> {
+    replace_path_with_commit(staged, dst, || Ok(()))
+}
+
+pub(crate) fn copy_file_safely_with_hash_and_commit<F: FnOnce() -> Result<()>>(
+    src: &Path,
+    dst: &Path,
+    post_commit: F,
+) -> Result<String> {
     let parent = dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| anyhow::anyhow!("Invalid destination path: {}", dst.display()))?;
     std::fs::create_dir_all(parent)?;
     if std::fs::symlink_metadata(dst).is_ok() && paths_refer_to_same_target(src, dst) {
-        return Ok(());
+        let sha256 = sha256_file(dst)?;
+        post_commit()?;
+        return Ok(sha256);
     }
     let part = parent.join(format!(".import-{}.part", uuid::Uuid::new_v4()));
     if let Err(err) = std::fs::copy(src, &part) {
         let _ = std::fs::remove_file(&part);
         return Err(err).with_context(|| format!("Failed to copy '{}'", src.display()));
     }
-    replace_path_safely(&part, dst)
+    let sha256 = match sha256_file(&part) {
+        Ok(digest) => digest,
+        Err(err) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(err);
+        }
+    };
+    replace_path_with_commit(&part, dst, post_commit)?;
+    Ok(sha256)
+}
+
+fn validate_dir_no_symlinks(src_root: &Path, dir: &Path, skip_rust_target: bool) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Symlinks are not permitted inside imported folder: {}",
+                p.display()
+            );
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || (skip_rust_target && dir == src_root && name == "target") {
+            continue;
+        }
+        if meta.is_dir() {
+            validate_dir_no_symlinks(src_root, &p, skip_rust_target)?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_dir_filtered_inner(
@@ -489,10 +555,11 @@ fn copy_dir_filtered_inner(
     Ok(())
 }
 
-pub(crate) fn copy_dir_safely_filtered(
+pub(crate) fn copy_dir_safely_filtered_with_commit<F: FnOnce() -> Result<()>>(
     src: &Path,
     dst: &Path,
     skip_rust_target: bool,
+    post_commit: F,
 ) -> Result<()> {
     let parent = dst
         .parent()
@@ -503,10 +570,29 @@ pub(crate) fn copy_dir_safely_filtered(
         .with_context(|| format!("Failed to resolve source folder '{}'", src.display()))?;
     let canonical_dst_parent = std::fs::canonicalize(parent)
         .with_context(|| format!("Failed to resolve destination folder '{}'", parent.display()))?;
-    if std::fs::symlink_metadata(dst).is_ok() && paths_refer_to_same_target(src, dst) {
+    let canonical_dst = std::fs::symlink_metadata(dst)
+        .ok()
+        .and_then(|_| std::fs::canonicalize(dst).ok());
+    if canonical_dst.as_ref().is_some_and(|cdst| cdst == &canonical_src) {
+        validate_dir_no_symlinks(src, src, skip_rust_target)?;
+        post_commit()?;
         return Ok(());
     }
-    if canonical_dst_parent.starts_with(&canonical_src) {
+    if canonical_dst
+        .as_ref()
+        .is_some_and(|cdst| canonical_src.starts_with(cdst))
+    {
+        bail!(
+            "Cannot replace destination folder '{}' because it contains the source folder '{}'",
+            dst.display(),
+            src.display()
+        );
+    }
+    if canonical_dst_parent.starts_with(&canonical_src)
+        || canonical_dst
+            .as_ref()
+            .is_some_and(|cdst| cdst.starts_with(&canonical_src))
+    {
         bail!("Cannot import a folder into itself or a subdirectory of itself");
     }
     let staging = parent.join(format!(".import-{}", uuid::Uuid::new_v4()));
@@ -514,7 +600,7 @@ pub(crate) fn copy_dir_safely_filtered(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err);
     }
-    replace_path_safely(&staging, dst)
+    replace_path_with_commit(&staging, dst, post_commit)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -652,17 +738,54 @@ fn inspect_mod_manifest_strict(
     Ok(None)
 }
 
-fn validate_zip_entry_paths(path: &Path) -> Result<()> {
+const MAX_CONTENT_ARCHIVE_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PACK_ARCHIVE_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn validate_zip_archive(path: &Path, max_unpacked_bytes: u64) -> Result<()> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("Failed to open archive '{}'", path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
         .with_context(|| format!("Invalid zip archive '{}'", path.display()))?;
+    let mut total_bytes: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+
     for i in 0..archive.len() {
-        let entry = archive.by_index(i)?;
+        let mut entry = archive
+            .by_index(i)
+            .with_context(|| format!("Corrupt zip entry #{i} in '{}'", path.display()))?;
+        let raw_name = entry.name().to_string();
         if entry.is_dir() {
+            let trimmed = raw_name.trim_end_matches('/');
+            if !trimmed.is_empty() && trimmed != "." {
+                crate::native_mods::package::validate_safe_relative_path(trimmed)?;
+            }
             continue;
         }
-        crate::native_mods::package::validate_safe_relative_path(entry.name())?;
+        let rel = crate::native_mods::package::validate_safe_relative_path(&raw_name)?;
+        if entry.size() > max_unpacked_bytes {
+            bail!(
+                "Entry '{rel}' in '{}' exceeds maximum allowed unpacked size ({max_unpacked_bytes} bytes)",
+                path.display()
+            );
+        }
+        loop {
+            let read = entry.read(&mut buf).with_context(|| {
+                format!(
+                    "Corrupt or unreadable entry '{rel}' in '{}'",
+                    path.display()
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(read as u64);
+            if total_bytes > max_unpacked_bytes {
+                bail!(
+                    "Archive '{}' unpacks to more than {max_unpacked_bytes} bytes",
+                    path.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -851,8 +974,10 @@ pub fn import_local_mod(
             }
             let dest_dir = instance_game_dir.join(ModKind::ContentMod.folder_name(engine));
             let dst = dest_dir.join(crate::net::sanitize_path_segment(&meta.id));
-            copy_dir_safely_filtered(source_path, &dst, true)?;
-            set_mod_enabled_in_list(instance_game_dir, engine, &meta.id, true)?;
+            let mod_id = meta.id.clone();
+            copy_dir_safely_filtered_with_commit(source_path, &dst, true, || {
+                set_mod_enabled_in_list(instance_game_dir, engine, &mod_id, true)
+            })?;
             return Ok(build_content_mod_entry(meta, engine, dst, None));
         }
 
@@ -881,7 +1006,7 @@ pub fn import_local_mod(
         let clean_dir = strip_disabled_suffix(dir_name);
         let dest_dir = instance_game_dir.join(kind.folder_name(engine));
         let dst = dest_dir.join(crate::net::sanitize_path_segment(clean_dir));
-        copy_dir_safely_filtered(source_path, &dst, false)?;
+        copy_dir_safely_filtered_with_commit(source_path, &dst, false, || Ok(()))?;
         return Ok(build_pack_mod_entry(clean_dir, kind, engine, dst, None));
     }
 
@@ -906,8 +1031,7 @@ pub fn import_local_mod(
         let dest_dir = instance_game_dir.join(ModKind::ShaderPack.folder_name(engine));
         let target_name = normalized_file_target_name(clean_name, "hshader", "shader");
         let dst = dest_dir.join(&target_name);
-        copy_file_safely(source_path, &dst)?;
-        let sha256 = sha256_file(&dst)?;
+        let sha256 = copy_file_safely_with_hash_and_commit(source_path, &dst, || Ok(()))?;
         let display_name = target_name
             .strip_suffix(".hshader")
             .unwrap_or(&target_name);
@@ -927,13 +1051,14 @@ pub fn import_local_mod(
         if meta.is_native {
             return crate::net::import_local_native_mod(source_path, instance_game_dir, engine);
         }
-        validate_zip_entry_paths(source_path)?;
+        validate_zip_archive(source_path, MAX_CONTENT_ARCHIVE_UNPACKED_BYTES)?;
         let dest_dir = instance_game_dir.join(ModKind::ContentMod.folder_name(engine));
         let target_name = normalized_file_target_name(clean_name, &ext, &meta.id);
         let dst = dest_dir.join(target_name);
-        copy_file_safely(source_path, &dst)?;
-        set_mod_enabled_in_list(instance_game_dir, engine, &meta.id, true)?;
-        let sha256 = sha256_file(&dst)?;
+        let mod_id = meta.id.clone();
+        let sha256 = copy_file_safely_with_hash_and_commit(source_path, &dst, || {
+            set_mod_enabled_in_list(instance_game_dir, engine, &mod_id, true)
+        })?;
         return Ok(build_content_mod_entry(meta, engine, dst, Some(sha256)));
     }
 
@@ -942,7 +1067,7 @@ pub fn import_local_mod(
             if meta.is_native {
                 return crate::net::import_local_native_mod(source_path, instance_game_dir, engine);
             }
-            validate_zip_entry_paths(source_path)?;
+            validate_zip_archive(source_path, MAX_CONTENT_ARCHIVE_UNPACKED_BYTES)?;
             let default_ext = if engine.as_str() == "horizon" {
                 "hmod"
             } else {
@@ -953,9 +1078,10 @@ pub fn import_local_mod(
                 "{}.{default_ext}",
                 crate::net::sanitize_path_segment(&meta.id)
             ));
-            copy_file_safely(source_path, &dst)?;
-            set_mod_enabled_in_list(instance_game_dir, engine, &meta.id, true)?;
-            let sha256 = sha256_file(&dst)?;
+            let mod_id = meta.id.clone();
+            let sha256 = copy_file_safely_with_hash_and_commit(source_path, &dst, || {
+                set_mod_enabled_in_list(instance_game_dir, engine, &mod_id, true)
+            })?;
             return Ok(build_content_mod_entry(meta, engine, dst, Some(sha256)));
         }
 
@@ -975,11 +1101,11 @@ pub fn import_local_mod(
                 )
             })?;
 
+        validate_zip_archive(source_path, MAX_PACK_ARCHIVE_UNPACKED_BYTES)?;
         let dest_dir = instance_game_dir.join(kind.folder_name(engine));
         let target_name = normalized_file_target_name(clean_name, "zip", "pack");
         let dst = dest_dir.join(&target_name);
-        copy_file_safely(source_path, &dst)?;
-        let sha256 = sha256_file(&dst)?;
+        let sha256 = copy_file_safely_with_hash_and_commit(source_path, &dst, || Ok(()))?;
         let display_name = target_name.strip_suffix(".zip").unwrap_or(&target_name);
         return Ok(build_pack_mod_entry(
             display_name,
@@ -1537,6 +1663,306 @@ mod tests {
             BatchModImportReport::default().summary_message(),
             "No files or folders were provided to import."
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_stored_zip_entries(path: &Path, entries: &[(&str, &[u8])]) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let f = std::fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    fn corrupt_marker_byte(path: &Path, marker: &[u8]) {
+        let mut raw = std::fs::read(path).unwrap();
+        let pos = raw
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("marker byte sequence present in stored zip");
+        raw[pos] ^= 0xFF;
+        std::fs::write(path, raw).unwrap();
+    }
+
+    #[test]
+    fn import_local_mod_rejects_destination_containing_source_without_deleting_files() {
+        let root = std::env::temp_dir().join(format!("sunrise-dst-parent-{}", uuid::Uuid::new_v4()));
+        let demo_dir = root.join("sunrise-mods/demo");
+        let project_dir = demo_dir.join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(demo_dir.join("keep.txt"), b"do-not-delete").unwrap();
+        std::fs::write(
+            project_dir.join("sunrise-mod.toml"),
+            b"id = 'demo'\nname = 'Demo'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+
+        let err = import_local_mod(&project_dir, &root, &EngineId::new("sunrise"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("contains the source folder"), "unexpected err: {err}");
+        assert!(project_dir.join("sunrise-mod.toml").is_file());
+        assert_eq!(
+            std::fs::read_to_string(demo_dir.join("keep.txt")).unwrap(),
+            "do-not-delete"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_local_mod_reimport_in_place_rejects_symlinked_folder() {
+        let root = std::env::temp_dir().join(format!("sunrise-self-sym-{}", uuid::Uuid::new_v4()));
+        let mod_dir = root.join("sunrise-mods/sym_self");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(
+            mod_dir.join("sunrise-mod.toml"),
+            b"id = 'sym_self'\nname = 'Sym Self'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", mod_dir.join("link.txt")).unwrap();
+
+        let err = import_local_mod(&mod_dir, &root, &EngineId::new("sunrise"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Symlinks"), "unexpected err: {err}");
+        assert!(!root.join("sunrise-mods.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_local_mod_rejects_corrupt_content_and_pack_archives_preserving_existing() {
+        let root = std::env::temp_dir().join(format!("sunrise-corrupt-zip-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let game = root.join("inst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let sunrise = EngineId::new("sunrise");
+
+        // Content mod archive: valid initial install, then corrupt payload byte in replacement.
+        let good_content = src.join("demo.smod");
+        write_stored_zip_entries(
+            &good_content,
+            &[
+                (
+                    "sunrise-mod.toml",
+                    b"id = 'demo'\nname = 'Demo'\nversion = '1.0.0'\n",
+                ),
+                ("data/payload.bin", b"GOOD_CONTENT_PAYLOAD_DATA"),
+            ],
+        );
+        let installed = import_local_mod(&good_content, &game, &sunrise, None).unwrap();
+        let dst = installed.installed_path.unwrap();
+        let original = std::fs::read(&dst).unwrap();
+
+        let bad_content = src.join("demo.smod");
+        write_stored_zip_entries(
+            &bad_content,
+            &[
+                (
+                    "sunrise-mod.toml",
+                    b"id = 'demo'\nname = 'Demo'\nversion = '2.0.0'\n",
+                ),
+                ("data/payload.bin", b"CORRUPT_CONTENT_MARKER_XYZ"),
+            ],
+        );
+        corrupt_marker_byte(&bad_content, b"CORRUPT_CONTENT_MARKER_XYZ");
+        let err = import_local_mod(&bad_content, &game, &sunrise, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Corrupt"), "unexpected err: {err}");
+        assert_eq!(std::fs::read(&dst).unwrap(), original);
+
+        // Resource pack archive: valid initial install, then corrupt payload byte in replacement.
+        let good_rp = src.join("pack.zip");
+        write_stored_zip_entries(
+            &good_rp,
+            &[
+                ("pack.mcmeta", b"{\"pack\":{\"pack_format\":15}}"),
+                ("assets/minecraft/textures/a.png", b"GOOD_PACK_BYTES_DATA"),
+            ],
+        );
+        let installed_rp = import_local_mod(&good_rp, &game, &sunrise, None).unwrap();
+        let rp_dst = installed_rp.installed_path.unwrap();
+        let original_rp = std::fs::read(&rp_dst).unwrap();
+
+        let bad_rp = src.join("pack.zip");
+        write_stored_zip_entries(
+            &bad_rp,
+            &[
+                ("pack.mcmeta", b"{\"pack\":{\"pack_format\":15}}"),
+                ("assets/minecraft/textures/a.png", b"CORRUPT_PACK_MARKER_XYZ"),
+            ],
+        );
+        corrupt_marker_byte(&bad_rp, b"CORRUPT_PACK_MARKER_XYZ");
+        let rp_err = import_local_mod(&bad_rp, &game, &sunrise, None)
+            .unwrap_err()
+            .to_string();
+        assert!(rp_err.contains("Corrupt"), "unexpected err: {rp_err}");
+        assert_eq!(std::fs::read(&rp_dst).unwrap(), original_rp);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_local_mod_rejects_pack_zip_with_path_traversal() {
+        let root = std::env::temp_dir().join(format!("sunrise-pack-trav-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let game = root.join("inst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let sunrise = EngineId::new("sunrise");
+
+        let auto_pack = src.join("evil-rp.zip");
+        write_zip_entries(
+            &auto_pack,
+            &[
+                ("pack.mcmeta", b"{\"pack\":{\"pack_format\":15}}"),
+                ("assets/example/file.txt", b"ok"),
+                ("../escape.txt", b"evil"),
+            ],
+        );
+        assert!(import_local_mod(&auto_pack, &game, &sunrise, None).is_err());
+
+        let fallback_pack = src.join("evil-fallback.zip");
+        write_zip_entries(
+            &fallback_pack,
+            &[("README.txt", b"hi"), ("../escape.txt", b"evil")],
+        );
+        assert!(
+            import_local_mod(&fallback_pack, &game, &sunrise, Some(ModKind::ResourcePack)).is_err()
+        );
+
+        let bad_dir_pack = src.join("evil-dir.zip");
+        write_zip_entries(
+            &bad_dir_pack,
+            &[
+                ("pack.mcmeta", b"{}"),
+                ("assets/ok.png", b"png"),
+                ("../evil_dir/", b""),
+            ],
+        );
+        assert!(import_local_mod(&bad_dir_pack, &game, &sunrise, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_local_mod_accepts_unicode_entries_in_content_archive() {
+        let root = std::env::temp_dir().join(format!("sunrise-unicode-mod-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let game = root.join("inst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+
+        let unicode_mod = src.join("unicode.smod");
+        write_zip_entries(
+            &unicode_mod,
+            &[
+                (
+                    "sunrise-mod.toml",
+                    b"id = 'unicode_mod'\nname = 'Unicode Mod'\nversion = '1.0.0'\n",
+                ),
+                ("data/éé.json", b"{}"),
+                ("data/😀.json", b"{}"),
+            ],
+        );
+        let imported = import_local_mod(&unicode_mod, &game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported.id, "unicode_mod");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_local_mod_rolls_back_replacement_if_mod_list_update_fails() {
+        let root = std::env::temp_dir().join(format!("sunrise-rollback-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let game = root.join("inst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let sunrise = EngineId::new("sunrise");
+
+        let v1 = src.join("demo.smod");
+        write_zip_entries(
+            &v1,
+            &[(
+                "sunrise-mod.toml",
+                b"id = 'demo'\nname = 'Demo'\nversion = '1.0.0'\n",
+            )],
+        );
+        let installed = import_local_mod(&v1, &game, &sunrise, None).unwrap();
+        let dst = installed.installed_path.unwrap();
+        let v1_bytes = std::fs::read(&dst).unwrap();
+
+        // Force set_mod_enabled_in_list to fail by replacing sunrise-mods.txt with a directory.
+        let list_path = game.join("sunrise-mods.txt");
+        let _ = std::fs::remove_file(&list_path);
+        std::fs::create_dir_all(&list_path).unwrap();
+
+        let v2 = src.join("demo.smod");
+        write_zip_entries(
+            &v2,
+            &[(
+                "sunrise-mod.toml",
+                b"id = 'demo'\nname = 'Demo'\nversion = '2.0.0'\n",
+            )],
+        );
+        assert!(import_local_mod(&v2, &game, &sunrise, None).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), v1_bytes);
+
+        let leftovers: Vec<_> = std::fs::read_dir(dst.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".backup-") || n.starts_with(".import-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_mod_enabled_in_list_serializes_concurrent_updates() {
+        let root = std::env::temp_dir().join(format!("sunrise-modlist-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sunrise = EngineId::new("sunrise");
+        let list_path = root.join("sunrise-mods.txt");
+
+        for _ in 0..20 {
+            std::fs::write(&list_path, "mod.A:true\nmod.B:false\n").unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let b1 = std::sync::Arc::clone(&barrier);
+            let b2 = std::sync::Arc::clone(&barrier);
+            let r1 = root.clone();
+            let r2 = root.clone();
+            let e1 = sunrise.clone();
+            let e2 = sunrise.clone();
+
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                set_mod_enabled_in_list(&r1, &e1, "A", false).unwrap();
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                set_mod_enabled_in_list(&r2, &e2, "B", true).unwrap();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let content = std::fs::read_to_string(&list_path).unwrap();
+            assert!(content.contains("mod.A:false"), "lost update to A: {content}");
+            assert!(content.contains("mod.B:true"), "lost update to B: {content}");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

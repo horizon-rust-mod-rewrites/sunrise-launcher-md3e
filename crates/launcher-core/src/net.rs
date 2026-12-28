@@ -1490,16 +1490,19 @@ pub fn import_local_native_mod(
             format!("{}.{default_ext}", sanitize_path_segment(&bundle.manifest.id))
         };
         let dst = dest_dir.join(target_name);
-        crate::mods::copy_file_safely(source_path, &dst)?;
-        let digest = sha256_file(&dst)?;
+        let mod_id = bundle.manifest.id.clone();
+        let digest = crate::mods::copy_file_safely_with_hash_and_commit(source_path, &dst, || {
+            crate::mods::set_mod_enabled_in_list(instance_game_dir, engine, &mod_id, true)
+        })?;
         (dst, Some(digest))
     } else {
         let dst = dest_dir.join(sanitize_path_segment(&bundle.manifest.id));
-        crate::mods::copy_dir_safely_filtered(source_path, &dst, true)?;
+        let mod_id = bundle.manifest.id.clone();
+        crate::mods::copy_dir_safely_filtered_with_commit(source_path, &dst, true, || {
+            crate::mods::set_mod_enabled_in_list(instance_game_dir, engine, &mod_id, true)
+        })?;
         (dst, Some(bundle.content_digest.clone()))
     };
-
-    crate::mods::set_mod_enabled_in_list(instance_game_dir, engine, &bundle.manifest.id, true)?;
 
     let author = if bundle.manifest.authors.is_empty() {
         "Local".to_string()
