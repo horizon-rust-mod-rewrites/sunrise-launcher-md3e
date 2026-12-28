@@ -275,8 +275,17 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .child(
                                 MaterialButton::new("inst-import-mc-btn")
                                     .variant(ButtonVariant::Tonal)
-                                    .disabled(selected_instance.is_none())
+                                    .disabled(
+                                        selected_instance.is_none() || app.is_mod_mutation_busy(),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.is_mod_mutation_busy() {
+                                            this.set_status(
+                                                "Wait for active mod/native operations to finish first.",
+                                                cx,
+                                            );
+                                            return;
+                                        }
                                         let raw = this.mc_dir_input.read(cx).value().to_string();
                                         let cleaned = launcher_core::mc_install::clean_user_path(&raw);
                                         let source = if !cleaned.as_os_str().is_empty() {
@@ -289,7 +298,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                         match source {
                                             Some(dir) => match this.service.import_minecraft_into_selected(&dir) {
                                                 Ok(n) => {
-                                                    this.last_native_check = None;
+                                                    this.bump_mod_mutation_generation();
                                                     this.refresh_worlds_cache();
                                                     this.refresh_installed_mods_cache();
                                                     this.set_status(format!("Imported {n} file(s) from {}", dir.display()), cx);
@@ -301,27 +310,44 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     }))
                                     .child("Import from .minecraft"),
                             )
-                            .child(
+                            .child({
+                                let delete_blocked = selected_instance
+                                    .as_ref()
+                                    .is_none_or(|inst| app.is_instance_busy_for_delete(&inst.id));
                                 MaterialButton::new("inst-delete-btn")
                                     .variant(ButtonVariant::Outlined)
-                                    .disabled(selected_instance.is_none() || app.service.instances.instances.len() <= 1)
+                                    .disabled(
+                                        delete_blocked
+                                            || app.service.instances.instances.len() <= 1,
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(id) = this.service.instances.selected_instance_id.clone() {
+                                        if let Some(id) =
+                                            this.service.instances.selected_instance_id.clone()
+                                        {
+                                            if this.is_instance_busy_for_delete(&id) {
+                                                this.set_status(
+                                                    "Cannot delete an instance while a mod import or background task is running.",
+                                                    cx,
+                                                );
+                                                return;
+                                            }
                                             match this.service.instance_delete(&id) {
                                                 Ok(()) => {
                                                     this.mods_page = 0;
                                                     this.live_modrinth_results.clear();
-                                                    this.last_native_check = None;
+                                                    this.bump_mod_mutation_generation();
                                                     this.refresh_worlds_cache();
                                                     this.refresh_installed_mods_cache();
                                                     this.set_status("Deleted instance.", cx);
                                                 }
-                                                Err(e) => this.set_status(format!("Delete failed: {e}"), cx),
+                                                Err(e) => {
+                                                    this.set_status(format!("Delete failed: {e}"), cx)
+                                                }
                                             }
                                         }
                                     }))
-                                    .child("Delete"),
-                            ),
+                                    .child("Delete")
+                            }),
                     ),
             ),
         )

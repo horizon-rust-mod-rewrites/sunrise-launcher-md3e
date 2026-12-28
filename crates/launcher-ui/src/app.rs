@@ -100,6 +100,10 @@ pub struct LauncherApp {
     pub is_uploading_log: bool,
     pub is_preparing: bool,
     pub is_installing_mod: bool,
+    pub is_importing_local_mods: bool,
+    pub importing_local_mods_instance_id: Option<String>,
+    pub mod_mutation_generation: u64,
+    pub external_drag_count: Option<usize>,
     pub is_duplicating_instance: bool,
     pub is_checking_launcher_update: bool,
     pub is_updating_launcher: bool,
@@ -185,6 +189,10 @@ impl LauncherApp {
             is_uploading_log: false,
             is_preparing: false,
             is_installing_mod: false,
+            is_importing_local_mods: false,
+            importing_local_mods_instance_id: None,
+            mod_mutation_generation: 0,
+            external_drag_count: None,
             is_duplicating_instance: false,
             is_checking_launcher_update: false,
             is_updating_launcher: false,
@@ -539,8 +547,11 @@ impl LauncherApp {
         instance_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.is_duplicating_instance {
-            self.set_status("An instance duplication is already in progress...", cx);
+        if self.is_duplicating_instance || self.is_importing_local_mods {
+            self.set_status(
+                "An instance duplication or mod import is already in progress...",
+                cx,
+            );
             return;
         }
         let (src_name, src_dir, dup) = match self.service.prepare_instance_duplicate(&instance_id) {
@@ -621,8 +632,8 @@ impl LauncherApp {
         world_to_join: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.is_building_native || self.is_downloading {
-            self.set_status("A build or download is already in progress...", cx);
+        if self.is_building_native || self.is_downloading || self.is_importing_local_mods {
+            self.set_status("A build, download, or mod import is already in progress...", cx);
             return;
         }
         let Some(instance) = self
@@ -795,9 +806,33 @@ impl LauncherApp {
         }
     }
 
+    pub fn is_mod_mutation_busy(&self) -> bool {
+        self.is_importing_local_mods
+            || self.is_installing_mod
+            || self.is_building_native
+            || self.is_checking_native
+    }
+
+    pub fn bump_mod_mutation_generation(&mut self) {
+        self.mod_mutation_generation = self.mod_mutation_generation.wrapping_add(1);
+        self.last_native_check = None;
+    }
+
+    pub fn is_instance_busy_for_delete(&self, instance_id: &str) -> bool {
+        self.importing_local_mods_instance_id.as_deref() == Some(instance_id)
+            || self.is_importing_local_mods
+            || self.is_installing_mod
+            || self.is_building_native
+            || self.is_checking_native
+            || self.is_duplicating_instance
+    }
+
     pub fn start_background_native_check(&mut self, instance_id: String, cx: &mut Context<Self>) {
-        if self.is_checking_native || self.is_building_native {
-            self.set_status("A native check or build is already in progress...", cx);
+        if self.is_mod_mutation_busy() {
+            self.set_status(
+                "A native check, build, or mod operation is already in progress...",
+                cx,
+            );
             return;
         }
         let Some(instance) = self
@@ -819,6 +854,8 @@ impl LauncherApp {
             return;
         };
 
+        let check_gen = self.mod_mutation_generation;
+        let check_inst_id = instance_id.clone();
         self.is_checking_native = true;
         self.set_status("Checking native mod compatibility in background...", cx);
 
@@ -846,6 +883,18 @@ impl LauncherApp {
                             app.is_checking_native = false;
                             match result {
                                 Ok(report) => {
+                                    let is_fresh = app.mod_mutation_generation == check_gen
+                                        && app
+                                            .service
+                                            .selected_instance()
+                                            .is_some_and(|i| i.id == check_inst_id);
+                                    if !is_fresh {
+                                        app.set_status(
+                                            "Discarded stale native compatibility check after mods or instance changed.",
+                                            cx,
+                                        );
+                                        return;
+                                    }
                                     let usable = report
                                         .mods
                                         .iter()
@@ -1118,8 +1167,8 @@ impl LauncherApp {
 
     /// Downloads and installs a mod or pack into the selected instance on a background thread.
     pub fn start_background_mod_install(&mut self, entry: ModEntry, cx: &mut Context<Self>) {
-        if self.is_installing_mod {
-            self.set_status("A mod/pack installation is already in progress...", cx);
+        if self.is_mod_mutation_busy() {
+            self.set_status("A mod or native operation is already in progress...", cx);
             return;
         }
         let Some(instance) = self.service.selected_instance().cloned() else {
@@ -1149,7 +1198,7 @@ impl LauncherApp {
                             app.is_installing_mod = false;
                             match result {
                                 Ok(installed) => {
-                                    app.last_native_check = None;
+                                    app.bump_mod_mutation_generation();
                                     app.refresh_installed_mods_cache();
                                     app.refresh_storage_cache();
                                     app.set_status(
@@ -1175,6 +1224,155 @@ impl LauncherApp {
                         break;
                     }
                 }
+            }
+        })
+        .detach();
+    }
+
+    pub fn preferred_drop_mod_kind(&self) -> Option<ModKind> {
+        match self.mods_tab.as_str() {
+            "resourcepacks" => Some(ModKind::ResourcePack),
+            "shaderpacks" => Some(ModKind::ShaderPack),
+            "datapacks" => Some(ModKind::DataPack),
+            _ => None,
+        }
+    }
+
+    /// Imports one or more local mod/pack files or folders on a background OS thread without blocking the UI.
+    pub fn start_background_local_mod_import(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.is_mod_mutation_busy() {
+            self.set_status("A mod or native operation is already in progress...", cx);
+            return;
+        }
+        let Some(instance) = self.service.selected_instance().cloned() else {
+            self.set_status("No instance selected.", cx);
+            return;
+        };
+        let preferred_kind = self.preferred_drop_mod_kind();
+        let count = paths.len();
+        self.is_importing_local_mods = true;
+        self.importing_local_mods_instance_id = Some(instance.id.clone());
+        self.set_status(
+            if count == 1 {
+                "Importing 1 item...".to_string()
+            } else {
+                format!("Importing {count} items...")
+            },
+            cx,
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel::<launcher_core::mods::BatchModImportReport>();
+        std::thread::spawn(move || {
+            let report = launcher_core::mods::import_local_mods(
+                &paths,
+                &instance.game_dir,
+                &instance.engine,
+                preferred_kind,
+            );
+            let _ = tx.send(report);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(report) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_importing_local_mods = false;
+                            app.importing_local_mods_instance_id = None;
+                            for entry in &report.imported {
+                                app.service.log(
+                                    LogLevel::Info,
+                                    "mods",
+                                    format!(
+                                        "Imported {} '{}' ({})",
+                                        entry.kind.label(),
+                                        entry.name,
+                                        entry.id
+                                    ),
+                                );
+                            }
+                            for (path, err) in &report.failed {
+                                app.service.log(
+                                    LogLevel::Warn,
+                                    "mods",
+                                    format!("Failed to import '{}': {err}", path.display()),
+                                );
+                            }
+                            if !report.imported.is_empty() {
+                                app.bump_mod_mutation_generation();
+                                app.refresh_installed_mods_cache();
+                                app.refresh_storage_cache();
+                                if app.mods_tab != "installed" {
+                                    app.mods_tab = "installed".into();
+                                    app.mods_page = 0;
+                                    app.live_modrinth_results.clear();
+                                }
+                            }
+                            app.set_status(report.summary_message(), cx);
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(80))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_importing_local_mods = false;
+                            app.importing_local_mods_instance_id = None;
+                            app.set_status("Local mod import worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Opens a native OS file or folder picker for importing local mods/packs into the selected instance.
+    pub fn open_mod_file_picker(&mut self, directories: bool, cx: &mut Context<Self>) {
+        if self.is_mod_mutation_busy() {
+            self.set_status("A mod or native operation is already in progress...", cx);
+            return;
+        }
+        if self.service.selected_instance().is_none() {
+            self.set_status("No instance selected.", cx);
+            return;
+        }
+        let prompt_label = if directories {
+            "Import Mod or Pack Folder(s)"
+        } else {
+            "Import Mod or Pack File(s)"
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: true,
+            prompt: Some(prompt_label.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            match rx.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.start_background_local_mod_import(paths, cx);
+                    });
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.set_status(format!("File picker failed: {err}"), cx);
+                    });
+                }
+                Err(_) => {}
             }
         })
         .detach();
@@ -1654,6 +1852,9 @@ impl LauncherApp {
 
 impl Render for LauncherApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() || self.route != Route::Mods {
+            self.external_drag_count = None;
+        }
         if self.route == Route::Mods {
             let cur_q = self.mods_search_input.read(cx).value().to_string();
             if cur_q != self.last_mods_query {
@@ -1661,6 +1862,17 @@ impl Render for LauncherApp {
                 self.mods_page = 0;
             }
         }
+
+        let is_mods_route = self.route == Route::Mods;
+        let show_drop_overlay =
+            is_mods_route && self.external_drag_count.is_some() && cx.has_active_drag();
+        let drag_count = self.external_drag_count.unwrap_or(0);
+        let preferred_kind = self.preferred_drop_mod_kind();
+        let target_instance_label = self
+            .service
+            .selected_instance()
+            .map(|inst| format!("{} ({})", inst.name, inst.engine))
+            .unwrap_or_else(|| "selected instance".into());
 
         let page_content: AnyElement = match self.route {
             Route::Home => pages::home::render(self, cx).into_any_element(),
@@ -1679,6 +1891,25 @@ impl Render for LauncherApp {
             .size_full()
             .bg(color(ColorRole::SURFACE))
             .text_color(color(ColorRole::ON_SURFACE))
+            .when(is_mods_route, |el| {
+                el.on_drag_move::<ExternalPaths>(cx.listener(
+                    |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                        let count = event.drag(cx).paths().len();
+                        if count > 0 && this.external_drag_count != Some(count) {
+                            this.external_drag_count = Some(count);
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop::<ExternalPaths>(cx.listener(
+                    |this, paths: &ExternalPaths, _, cx| {
+                        this.external_drag_count = None;
+                        if !paths.paths().is_empty() {
+                            this.start_background_local_mod_import(paths.paths().to_vec(), cx);
+                        }
+                    },
+                ))
+            })
             .child(self.render_rail(cx))
             .child(
                 div()
@@ -1698,12 +1929,93 @@ impl Render for LauncherApp {
                     })
                     .child(
                         div()
-                            .id("main-scroll-pane")
-                            .track_scroll(&self.main_scroll_handle)
+                            .relative()
                             .flex_1()
-                            .p(rem(1.5))
-                            .overflow_y_scroll()
-                            .child(page_content),
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("main-scroll-pane")
+                                    .track_scroll(&self.main_scroll_handle)
+                                    .size_full()
+                                    .p(rem(1.5))
+                                    .overflow_y_scroll()
+                                    .child(page_content),
+                            )
+                            .when(show_drop_overlay, |el| {
+                                let mut scrim = color(ColorRole::SURFACE);
+                                scrim.a = 0.92;
+                                let headline = if drag_count == 1 {
+                                    format!("Drop 1 item to install into {target_instance_label}")
+                                } else {
+                                    format!(
+                                        "Drop {drag_count} items to install into {target_instance_label}"
+                                    )
+                                };
+                                let hint = match preferred_kind {
+                                    Some(kind) => format!(
+                                        "Auto-detects .smod, .hmod, .hshader, pack .zip, and unpacked folders • Generic .zip files install as {}",
+                                        kind.label()
+                                    ),
+                                    None => {
+                                        "Auto-detects .smod, .hmod, .hshader, pack .zip, and unpacked mod/pack folders"
+                                            .into()
+                                    }
+                                };
+                                let upload_sym = Symbol::named("upload_file")
+                                    .or_else(|| Symbol::named("apps"))
+                                    .expect("fallback symbol exists");
+
+                                el.child(
+                                    div()
+                                        .id("mods-drop-overlay-backdrop")
+                                        .absolute()
+                                        .inset_0()
+                                        .p(px(24.0))
+                                        .bg(scrim)
+                                        .occlude()
+                                        .on_drop::<ExternalPaths>(cx.listener(
+                                            |this, paths: &ExternalPaths, _, cx| {
+                                                this.external_drag_count = None;
+                                                if !paths.paths().is_empty() {
+                                                    this.start_background_local_mod_import(
+                                                        paths.paths().to_vec(),
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
+                                        .child(
+                                            drop_target(
+                                                "mods-drop-overlay",
+                                                "Drop mods or packs to install",
+                                                true,
+                                            )
+                                            .size_full()
+                                            .p(px(32.0))
+                                            .gap(px(12.0))
+                                            .child(
+                                                gpui_kit_material::icons::Icon::from(upload_sym)
+                                                    .size(px(48.0))
+                                                    .color(color(ColorRole::PRIMARY)),
+                                            )
+                                            .child(
+                                                accessible_text("mods-drop-overlay-title", headline)
+                                                    .text_size(TEXT_HEADLINE)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(color(ColorRole::ON_SURFACE)),
+                                            )
+                                            .child(
+                                                accessible_text("mods-drop-overlay-hint", hint)
+                                                    .whitespace_normal()
+                                                    .text_size(TEXT_BODY)
+                                                    .text_color(color(
+                                                        ColorRole::ON_SURFACE_VARIANT,
+                                                    )),
+                                            ),
+                                        ),
+                                )
+                            }),
                     ),
             )
     }

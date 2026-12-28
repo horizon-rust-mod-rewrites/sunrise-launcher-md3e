@@ -481,6 +481,75 @@ impl LauncherService {
         Ok(imported)
     }
 
+    pub fn import_local_mod_into_selected(
+        &mut self,
+        source: &std::path::Path,
+        preferred_kind: Option<ModKind>,
+    ) -> Result<ModEntry> {
+        let instance = self
+            .instances
+            .selected()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+        let imported = crate::mods::import_local_mod(
+            source,
+            &instance.game_dir,
+            &instance.engine,
+            preferred_kind,
+        )?;
+        self.log(
+            LogLevel::Info,
+            "mods",
+            format!(
+                "Imported {} '{}' ({}) into '{}'",
+                imported.kind.label(),
+                imported.name,
+                imported.id,
+                instance.name
+            ),
+        );
+        Ok(imported)
+    }
+
+    pub fn import_local_mods_into_selected(
+        &mut self,
+        sources: &[PathBuf],
+        preferred_kind: Option<ModKind>,
+    ) -> Result<crate::mods::BatchModImportReport> {
+        let instance = self
+            .instances
+            .selected()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
+        let report = crate::mods::import_local_mods(
+            sources,
+            &instance.game_dir,
+            &instance.engine,
+            preferred_kind,
+        );
+        for entry in &report.imported {
+            self.log(
+                LogLevel::Info,
+                "mods",
+                format!(
+                    "Imported {} '{}' ({}) into '{}'",
+                    entry.kind.label(),
+                    entry.name,
+                    entry.id,
+                    instance.name
+                ),
+            );
+        }
+        for (path, err) in &report.failed {
+            self.log(
+                LogLevel::Warn,
+                "mods",
+                format!("Failed to import '{}': {err}", path.display()),
+            );
+        }
+        Ok(report)
+    }
+
     /// Ensures the engine binary is installed (downloading & verifying SHA-256 if needed),
     /// compiles native mods if enabled and pending when `build_native_if_needed` is true,
     /// then spawns the game client process and streams its stdout/stderr into the Console buffer.

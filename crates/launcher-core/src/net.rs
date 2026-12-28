@@ -1454,29 +1454,6 @@ pub fn install_mod_entry(
     Ok(installed)
 }
 
-fn copy_native_mod_dir_filtered(src_root: &Path, src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let p = entry.path();
-        let meta = std::fs::symlink_metadata(&p)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".git" || (src == src_root && name == "target") {
-            continue;
-        }
-        let out = dst.join(entry.file_name());
-        if meta.is_dir() {
-            copy_native_mod_dir_filtered(src_root, &p, &out)?;
-        } else if meta.is_file() {
-            std::fs::copy(&p, &out)?;
-        }
-    }
-    Ok(())
-}
-
 /// Validates and imports a local `.smod`/`.hmod` archive or unpacked native mod project folder
 /// into `<instance_game_dir>/<native_mods_dir>/`, enabling it in `sunrise-mods.txt`/`horizon-mods.txt`.
 pub fn import_local_native_mod(
@@ -1493,31 +1470,39 @@ pub fn import_local_native_mod(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("mod.smod");
-        let clean_name = raw_name.strip_suffix(".disabled").unwrap_or(raw_name);
-        let target_name = if clean_name.ends_with(".smod") || clean_name.ends_with(".hmod") {
-            sanitize_path_segment(clean_name)
+        let clean_name = crate::mods::strip_disabled_suffix(raw_name);
+        let default_ext = if engine.as_str() == "horizon" {
+            "hmod"
         } else {
-            let ext = if engine.as_str() == "horizon" {
-                "hmod"
+            "smod"
+        };
+        let target_name = if let Some((stem, ext)) = clean_name.rsplit_once('.')
+            && (ext.eq_ignore_ascii_case("smod") || ext.eq_ignore_ascii_case("hmod"))
+        {
+            let ext_lower = ext.to_ascii_lowercase();
+            let candidate = sanitize_path_segment(&format!("{stem}.{ext_lower}"));
+            if candidate.ends_with(&format!(".{ext_lower}")) {
+                candidate
             } else {
-                "smod"
-            };
-            format!("{}.{ext}", sanitize_path_segment(&bundle.manifest.id))
+                format!("{}.{default_ext}", sanitize_path_segment(&bundle.manifest.id))
+            }
+        } else {
+            format!("{}.{default_ext}", sanitize_path_segment(&bundle.manifest.id))
         };
         let dst = dest_dir.join(target_name);
-        std::fs::copy(source_path, &dst)?;
-        let digest = sha256_file(&dst)?;
+        let mod_id = bundle.manifest.id.clone();
+        let digest = crate::mods::copy_file_safely_with_hash_and_commit(source_path, &dst, || {
+            crate::mods::set_mod_enabled_in_list(instance_game_dir, engine, &mod_id, true)
+        })?;
         (dst, Some(digest))
     } else {
         let dst = dest_dir.join(sanitize_path_segment(&bundle.manifest.id));
-        if dst.exists() {
-            std::fs::remove_dir_all(&dst)?;
-        }
-        copy_native_mod_dir_filtered(source_path, source_path, &dst)?;
+        let mod_id = bundle.manifest.id.clone();
+        crate::mods::copy_dir_safely_filtered_with_commit(source_path, &dst, true, || {
+            crate::mods::set_mod_enabled_in_list(instance_game_dir, engine, &mod_id, true)
+        })?;
         (dst, Some(bundle.content_digest.clone()))
     };
-
-    crate::mods::set_mod_enabled_in_list(instance_game_dir, engine, &bundle.manifest.id, true)?;
 
     let author = if bundle.manifest.authors.is_empty() {
         "Local".to_string()
@@ -1547,7 +1532,10 @@ pub fn import_local_native_mod(
         sha512: None,
         update_available: None,
         native_pin: Some(bundle.manifest.native.engine_commit),
-        uses_mixins: bundle.manifest.native.has_mixins,
+        uses_mixins: bundle.manifest.native.has_mixins
+            || bundle.manifest.native.has_modules
+            || bundle.manifest.native.has_bridges
+            || bundle.manifest.native.has_loops,
         compatible_builds: Vec::new(),
     })
 }
@@ -1918,6 +1906,41 @@ mod tests {
         }
         let err = import_local_native_mod(&content_only, &game_dir, &engine).unwrap_err();
         assert!(err.to_string().contains("[native]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_local_native_normalizes_case_and_preserves_reimport_in_place() {
+        let dir = std::env::temp_dir().join(format!("sunrise-import-native-case-{}", uuid::Uuid::new_v4()));
+        let game_dir = dir.join("instance");
+        std::fs::create_dir_all(&game_dir).unwrap();
+
+        let upper = dir.join("UpperCase.SMOD.DISABLED");
+        {
+            let file = std::fs::File::create(&upper).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("sunrise-mod.toml", opts).unwrap();
+            zw.write_all(
+                b"id = 'upper_case'\nname = 'Upper Case'\nversion = '1.0.0'\n[native]\ngame = '26.3'\nsunrise = '814d486a73389a36d02a4e5b1e04e43edd13a439'\n",
+            )
+            .unwrap();
+            zw.start_file("Cargo.toml", opts).unwrap();
+            zw.write_all(b"[package]\nname = 'upper_case'\nversion = '1.0.0'\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let engine = EngineId::new("sunrise");
+        let entry = import_local_native_mod(&upper, &game_dir, &engine).unwrap();
+        let dest = entry.installed_path.unwrap();
+        assert!(dest.ends_with("sunrise-native-mods/UpperCase.smod"));
+        let original_bytes = std::fs::read(&dest).unwrap();
+
+        let reimported = import_local_native_mod(&dest, &game_dir, &engine).unwrap();
+        assert_eq!(reimported.installed_path.unwrap(), dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), original_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

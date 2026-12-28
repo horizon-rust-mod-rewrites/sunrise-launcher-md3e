@@ -244,7 +244,9 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                             || app.is_duplicating_instance
                                             || app.is_downloading
                                             || app.is_building_native
-                                            || app.is_preparing,
+                                            || app.is_preparing
+                                            || app.is_installing_mod
+                                            || app.is_importing_local_mods,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let raw = this.relocate_input.read(cx).value().to_string();
