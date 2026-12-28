@@ -616,6 +616,18 @@ fn apply_cargo_pkg_env(
 }
 
 fn normalize_subcrate_dir(base_dir: &str, raw_path: &str) -> Option<String> {
+    if raw_path.is_empty()
+        || raw_path.contains('\0')
+        || raw_path.starts_with('/')
+        || raw_path.starts_with('\\')
+        || raw_path.as_bytes().get(1) == Some(&b':')
+        || Path::new(raw_path).is_absolute()
+        || Path::new(raw_path)
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return None;
+    }
     let mut parts: Vec<&str> = if base_dir.is_empty() {
         Vec::new()
     } else {
@@ -970,7 +982,7 @@ fn uses_json_mentions_game(bundle: &NativeModBundle) -> bool {
     bundle
         .files
         .get("uses.json")
-        .is_some_and(|bytes| bytes.windows(6).any(|w| w == b"\"game:"))
+        .is_some_and(|bytes| super::horizon_surface::uses_json_mentions_game(bytes))
 }
 
 /// Checks Horizon native mods using static manifest/Cargo inspection, nested `surface.json`
@@ -1958,14 +1970,10 @@ fn run_command_streaming(
 fn write_argfile(path: &Path, args: &[String]) -> Result<()> {
     let mut out = String::new();
     for arg in args {
-        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
-        if escaped.contains([' ', '\t', '"', '\'']) {
-            out.push('"');
-            out.push_str(&escaped);
-            out.push('"');
-        } else {
-            out.push_str(arg);
+        if arg.contains(['\n', '\r']) {
+            bail!("Argument file entry cannot contain newline characters");
         }
+        out.push_str(arg);
         out.push('\n');
     }
     std::fs::write(path, out)?;
@@ -2567,9 +2575,8 @@ impl RustcPlan {
                 && let Ok(text) = std::fs::read_to_string(file)
             {
                 for line in text.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        out.push(trimmed.trim_matches('"').to_string());
+                    if !line.is_empty() {
+                        out.push(line.to_string());
                     }
                 }
             } else {
@@ -2756,8 +2763,7 @@ fn expand(raw: &[String]) -> Vec<String> {
         if let Some(f) = a.strip_prefix('@') {
             if let Ok(txt) = std::fs::read_to_string(f) {
                 for l in txt.lines() {
-                    let t = l.trim();
-                    if !t.is_empty() { out.push(t.trim_matches('"').to_string()); }
+                    if !l.is_empty() { out.push(l.to_string()); }
                 }
                 continue;
             }
@@ -2841,9 +2847,7 @@ fn main() {
                     }
                     let mut body = String::new();
                     for l in &lines {
-                        let e = l.replace('\\', "\\\\").replace('"', "\\\"");
-                        if e.contains([' ', '\t', '"', '\'']) { body.push('"'); body.push_str(&e); body.push('"'); }
-                        else { body.push_str(l); }
+                        body.push_str(l);
                         body.push('\n');
                     }
                     let af = std::env::temp_dir().join(format!("hrw-fb-{}.args", std::process::id()));
@@ -2950,11 +2954,100 @@ fn resolve_registry_patch_paths(val: &mut toml::Value, joined: &Path) {
     }
 }
 
+fn enable_active_optional_mod_features(
+    doc: &mut toml::Table,
+    active_opt_mod_deps: &[(String, String)],
+    manifest_opt_active_ids: &[String],
+) {
+    let has_manifest_feat = doc
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|ft| manifest_opt_active_ids.iter().any(|id| ft.contains_key(id)));
+    if active_opt_mod_deps.is_empty() && !has_manifest_feat {
+        return;
+    }
+    let features_val = doc
+        .entry("features")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(features_tbl) = features_val.as_table_mut() else {
+        return;
+    };
+    let mut to_enable: BTreeSet<String> = BTreeSet::new();
+    for (dep_id, key) in active_opt_mod_deps {
+        let dep_syntax = format!("dep:{key}");
+        let weak_prefix = format!("{key}?/");
+        let uses_dep_syntax = features_tbl.iter().any(|(_, v)| {
+            v.as_array().is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(toml::Value::as_str)
+                    .any(|s| s == dep_syntax || s.starts_with(&weak_prefix))
+            })
+        });
+        if features_tbl.contains_key(dep_id) {
+            to_enable.insert(dep_id.clone());
+            if dep_id != key && !uses_dep_syntax {
+                let already_refs = features_tbl
+                    .get(dep_id)
+                    .and_then(toml::Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(toml::Value::as_str)
+                            .any(|s| s == key || s == dep_syntax)
+                    });
+                if !already_refs {
+                    to_enable.insert(key.clone());
+                }
+            }
+        } else if key == dep_id {
+            if !uses_dep_syntax {
+                to_enable.insert(key.clone());
+            } else {
+                features_tbl.insert(
+                    dep_id.clone(),
+                    toml::Value::Array(vec![toml::Value::String(dep_syntax)]),
+                );
+                to_enable.insert(dep_id.clone());
+            }
+        } else if features_tbl.contains_key(key) || !uses_dep_syntax {
+            features_tbl.insert(
+                dep_id.clone(),
+                toml::Value::Array(vec![toml::Value::String(key.clone())]),
+            );
+            to_enable.insert(dep_id.clone());
+        } else {
+            features_tbl.insert(
+                dep_id.clone(),
+                toml::Value::Array(vec![toml::Value::String(dep_syntax)]),
+            );
+            to_enable.insert(dep_id.clone());
+        }
+    }
+    for dep_id in manifest_opt_active_ids {
+        if features_tbl.contains_key(dep_id) {
+            to_enable.insert(dep_id.clone());
+        }
+    }
+    if to_enable.is_empty() {
+        return;
+    }
+    let default_val = features_tbl
+        .entry("default")
+        .or_insert_with(|| toml::Value::Array(Vec::new()));
+    if let Some(default_arr) = default_val.as_array_mut() {
+        for feat in to_enable {
+            if !default_arr.iter().any(|v| v.as_str() == Some(feat.as_str())) {
+                default_arr.push(toml::Value::String(feat));
+            }
+        }
+    }
+}
+
 /// Rewrites a staged crate's `Cargo.toml` in place for the shared Cargo workspace, stripping
 /// SDK deps (recording them for `RUSTC_WRAPPER`) and rewriting inter-mod/internals deps.
 #[allow(clippy::too_many_arguments)]
 fn rewrite_staged_cargo_toml(
     crate_dir: &Path,
+    mod_stage_root: &Path,
     rel_prefix: &str,
     bundle: &NativeModBundle,
     is_root: bool,
@@ -2965,10 +3058,16 @@ fn rewrite_staged_cargo_toml(
     plan: &mut RustcPlan,
     visited_dirs: &mut HashSet<PathBuf>,
 ) -> Result<()> {
-    let cargo_path = crate_dir.join("Cargo.toml");
     let canon_dir = std::fs::canonicalize(crate_dir)
         .with_context(|| format!("Failed canonicalizing {}", crate_dir.display()))?;
-    if !visited_dirs.insert(canon_dir) {
+    if !canon_dir.starts_with(mod_stage_root) {
+        bail!(
+            "Refusing to rewrite manifest outside mod staging directory: {}",
+            canon_dir.display()
+        );
+    }
+    let cargo_path = canon_dir.join("Cargo.toml");
+    if !visited_dirs.insert(canon_dir.clone()) {
         return Ok(());
     }
     let raw = std::fs::read_to_string(&cargo_path)?;
@@ -2990,6 +3089,7 @@ fn rewrite_staged_cargo_toml(
     }
 
     let mut subcrate_dirs: Vec<(PathBuf, String)> = Vec::new();
+    let mut active_opt_mod_deps: Vec<(String, String)> = Vec::new();
     let mut rewrite_dep_table = |deps: &mut toml::Table| -> Result<()> {
         let keys: Vec<String> = deps.keys().cloned().collect();
         for key in keys {
@@ -3012,7 +3112,7 @@ fn rewrite_staged_cargo_toml(
             if is_internals_package(&pkg) {
                 if let Some((int_pkg, int_dir)) = internals_dir_by_mod.get(&bundle.manifest.id) {
                     let mut tbl = toml::Table::new();
-                    tbl.insert("path".into(), toml::Value::String(rel_path_unix(crate_dir, int_dir)));
+                    tbl.insert("path".into(), toml::Value::String(rel_path_unix(&canon_dir, int_dir)));
                     tbl.insert("package".into(), toml::Value::String(int_pkg.clone()));
                     deps.insert(key, toml::Value::Table(tbl));
                 } else {
@@ -3032,11 +3132,14 @@ fn rewrite_staged_cargo_toml(
                     });
                 if let Some((dep_id, (dep_pkg_name, _, dep_dir))) = target_entry {
                     let mut tbl = toml::Table::new();
-                    tbl.insert("path".into(), toml::Value::String(rel_path_unix(crate_dir, dep_dir)));
+                    tbl.insert("path".into(), toml::Value::String(rel_path_unix(&canon_dir, dep_dir)));
                     tbl.insert("package".into(), toml::Value::String(dep_pkg_name.clone()));
                     let mut merged_features: BTreeSet<String> = BTreeSet::new();
                     if let Some(old_tbl) = val.as_table() {
                         if let Some(opt) = old_tbl.get("optional") {
+                            if opt.as_bool() == Some(true) {
+                                active_opt_mod_deps.push((dep_id.clone(), key.clone()));
+                            }
                             tbl.insert("optional".into(), opt.clone());
                         }
                         if let Some(df) = old_tbl.get("default-features") {
@@ -3078,8 +3181,27 @@ fn rewrite_staged_cargo_toml(
                 && let Some(sub_rel) = normalize_subcrate_dir(rel_prefix, raw_sub)
                 && bundle.files.contains_key(&format!("{sub_rel}/Cargo.toml"))
             {
-                let sub_abs = crate_dir.join(raw_sub);
-                subcrate_dirs.push((sub_abs, sub_rel));
+                let sub_abs = mod_stage_root.join(&sub_rel);
+                let canon_sub = std::fs::canonicalize(&sub_abs).with_context(|| {
+                    format!(
+                        "Failed canonicalizing local subcrate '{}' for '{}'",
+                        sub_rel, bundle.manifest.id
+                    )
+                })?;
+                if !canon_sub.starts_with(mod_stage_root) {
+                    bail!(
+                        "Local subcrate '{}' escapes staging directory for '{}'",
+                        raw_sub,
+                        bundle.manifest.id
+                    );
+                }
+                if let Some(tbl) = deps.get_mut(&key).and_then(toml::Value::as_table_mut) {
+                    tbl.insert(
+                        "path".into(),
+                        toml::Value::String(rel_path_unix(&canon_dir, &canon_sub)),
+                    );
+                }
+                subcrate_dirs.push((canon_sub, sub_rel));
             }
         }
         Ok(())
@@ -3100,6 +3222,19 @@ fn rewrite_staged_cargo_toml(
         }
     }
 
+    let manifest_opt_active_ids: Vec<String> = if is_root {
+        bundle
+            .manifest
+            .dependencies
+            .iter()
+            .filter(|d| d.optional && mod_pkg_by_id.contains_key(&d.id))
+            .map(|d| d.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    enable_active_optional_mod_features(&mut doc, &active_opt_mod_deps, &manifest_opt_active_ids);
+
     if is_root {
         let lib_entry = doc
             .entry("lib")
@@ -3113,11 +3248,12 @@ fn rewrite_staged_cargo_toml(
     }
 
     std::fs::write(&cargo_path, toml::to_string(&doc)?)?;
-    plan.register_crate(crate_dir, recorded_externs)?;
+    plan.register_crate(&canon_dir, recorded_externs)?;
 
     for (sub_abs, sub_rel) in subcrate_dirs {
         rewrite_staged_cargo_toml(
             &sub_abs,
+            mod_stage_root,
             &sub_rel,
             bundle,
             false,
@@ -3283,8 +3419,11 @@ pub fn build_horizon_registry_mods(
             "\n#[allow(unsafe_code)]\n#[path = \"__horizon_entry.rs\"] mod __horizon_entry;\n",
         );
         std::fs::write(&source_path, root_src).map_err(|e| tool_err(e.to_string(), Some(id)))?;
+        let mod_stage_root = std::fs::canonicalize(&mod_dir)
+            .map_err(|e| tool_err(format!("Failed canonicalizing '{}': {e}", mod_dir.display()), Some(id)))?;
         rewrite_staged_cargo_toml(
-            &mod_dir,
+            &mod_stage_root,
+            &mod_stage_root,
             "",
             project.bundle,
             true,
@@ -4031,6 +4170,196 @@ mod tests {
             resolve_mod_dep_aliases(&deps, "unaliased-mod"),
             BTreeSet::from(["unaliased_mod".to_string()])
         );
+    }
+
+    #[test]
+    fn normalize_subcrate_dir_rejects_absolute_paths_and_prefixes() {
+        assert_eq!(normalize_subcrate_dir("", "src/cloth"), Some("src/cloth".into()));
+        assert_eq!(normalize_subcrate_dir("src/sub", "../cloth"), Some("src/cloth".into()));
+        for bad in [
+            "",
+            "/tmp/dep",
+            "\\tmp\\dep",
+            "C:\\dep",
+            "C:/dep",
+            "C:dep",
+            "../escape",
+            "src/\0bad",
+        ] {
+            assert_eq!(normalize_subcrate_dir("", bad), None, "expected None for {bad:?}");
+        }
+
+        let commit = "a".repeat(40);
+        let cargo = "[package]\nname='demo'\nversion='0.1.0'\nedition='2024'\n[dependencies]\ndep = { path = '/tmp/dep' }\n";
+        let mut bundle = mk_bundle("demo", &commit, cargo, "pub fn ok() {}", &[], vec![], false);
+        bundle.files.insert(
+            "tmp/dep/Cargo.toml".into(),
+            b"[package]\nname='dep'\nversion='0.1.0'\nedition='2024'\n".to_vec(),
+        );
+        let all_ids = HashSet::from(["demo".to_string()]);
+        let refusal = mod_refusal_reason(&bundle, &all_ids)
+            .expect("absolute path dependency must be refused even if stripped path exists in bundle");
+        assert!(refusal.contains("outside the mod bundle"), "{refusal}");
+    }
+
+    #[test]
+    fn write_argfile_and_rewrite_args_keep_raw_unquoted_paths_with_spaces() {
+        let tmp = std::env::temp_dir().join(format!("hrw-space test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sdk_dir = tmp.join("my sdk/deps");
+        let lib_path = sdk_dir.join("libmod_api.so");
+        let af = tmp.join("direct.args");
+
+        write_argfile(
+            &af,
+            &["--extern".into(), format!("mod_api={}", lib_path.display())],
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&af).unwrap();
+        assert_eq!(raw, format!("--extern\nmod_api={}\n", lib_path.display()));
+        assert!(!raw.contains('"'), "argfile must not add shell quotes: {raw}");
+        assert!(write_argfile(&af, &["bad\narg".into()]).is_err());
+        assert!(write_argfile(&af, &["bad\rarg".into()]).is_err());
+
+        let mut plan = RustcPlan {
+            rustc: PathBuf::from("/opt/rust/bin/rustc"),
+            target: "x86_64-unknown-linux-gnu".into(),
+            search_dirs: vec![sdk_dir],
+            native_dirs: vec![],
+            crates: BTreeMap::new(),
+        };
+        plan.register_crate(&tmp, vec![("mod_api".into(), lib_path.clone())])
+            .unwrap();
+        let ok_args = vec![
+            "--crate-name".into(), "my_mod".into(),
+            "--crate-type".into(), "dylib".into(),
+            "--target".into(), "x86_64-unknown-linux-gnu".into(),
+        ];
+        let (_rewritten, out_af) = plan.rewrite_args(Some(&tmp), &ok_args).unwrap();
+        let out_af = out_af.unwrap();
+        let body = std::fs::read_to_string(&out_af).unwrap();
+        assert!(body.contains(&format!("--extern\nmod_api={}\n", lib_path.display())), "{body}");
+        assert!(!body.contains('"'), "wrapper argfile must not add shell quotes: {body}");
+        let _ = std::fs::remove_file(&out_af);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rewrite_staged_cargo_toml_enables_active_optional_mod_features_only() {
+        let tmp = std::env::temp_dir().join(format!("hrw-opt-{}", uuid::Uuid::new_v4()));
+        let mod_a_dir = tmp.join("native-api/mod_a");
+        let mod_b_dir = tmp.join("native-api/mod_b");
+        let mod_c_dir = tmp.join("native-api/mod_c");
+        let mod_d_dir = tmp.join("native-api/mod_d");
+        std::fs::create_dir_all(&mod_a_dir).unwrap();
+
+        let cargo_a = r#"
+[package]
+name = "mod_a"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+extra_feat = []
+use_c = ["dep:mod_c"]
+
+[dependencies]
+mod_b = { version = "0.1", optional = true }
+mod_c = { version = "0.1", optional = true }
+d_alias = { package = "mod_d", version = "0.1", optional = true }
+inactive_mod = { version = "0.1", optional = true }
+"#;
+        std::fs::write(mod_a_dir.join("Cargo.toml"), cargo_a).unwrap();
+
+        let commit = "a".repeat(40);
+        let bundle = mk_bundle(
+            "mod_a",
+            &commit,
+            cargo_a,
+            "pub fn ok() {}",
+            &[],
+            vec![
+                ModDependency { id: "mod_b".into(), optional: true },
+                ModDependency { id: "mod_c".into(), optional: true },
+                ModDependency { id: "mod_d".into(), optional: true },
+                ModDependency { id: "inactive_mod".into(), optional: true },
+            ],
+            false,
+        );
+        let all_mod_ids = HashSet::from([
+            "mod_a".into(),
+            "mod_b".into(),
+            "mod_c".into(),
+            "mod_d".into(),
+            "inactive_mod".into(),
+        ]);
+        let mod_pkg_by_id = HashMap::from([
+            ("mod_b".into(), ("mod_b".into(), "mod_b".into(), mod_b_dir)),
+            ("mod_c".into(), ("mod_c".into(), "mod_c".into(), mod_c_dir)),
+            ("mod_d".into(), ("mod_d".into(), "mod_d".into(), mod_d_dir)),
+        ]);
+        let internals_dir_by_mod = HashMap::new();
+        let sdk_externs = BTreeMap::new();
+        let mut plan = RustcPlan::default();
+        let mut visited = HashSet::new();
+        let stage_root = std::fs::canonicalize(&mod_a_dir).unwrap();
+
+        rewrite_staged_cargo_toml(
+            &stage_root,
+            &stage_root,
+            "",
+            &bundle,
+            true,
+            &all_mod_ids,
+            &mod_pkg_by_id,
+            &internals_dir_by_mod,
+            &sdk_externs,
+            &mut plan,
+            &mut visited,
+        )
+        .unwrap();
+
+        let rewritten: toml::Table = std::fs::read_to_string(mod_a_dir.join("Cargo.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let feats = rewritten["features"].as_table().unwrap();
+        let default_feats: BTreeSet<&str> = feats["default"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert!(default_feats.contains("mod_b"), "{feats:?}");
+        assert!(default_feats.contains("mod_c"), "{feats:?}");
+        assert!(default_feats.contains("mod_d"), "{feats:?}");
+        assert!(!default_feats.contains("use_c"), "unrelated feature must stay off: {feats:?}");
+        assert!(!default_feats.contains("extra_feat"), "{feats:?}");
+        assert!(!default_feats.contains("inactive_mod"), "{feats:?}");
+        assert_eq!(feats["mod_c"].as_array().unwrap()[0].as_str(), Some("dep:mod_c"));
+        assert_eq!(feats["mod_d"].as_array().unwrap()[0].as_str(), Some("d_alias"));
+
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(
+            rewrite_staged_cargo_toml(
+                &outside,
+                &stage_root,
+                "",
+                &bundle,
+                false,
+                &all_mod_ids,
+                &mod_pkg_by_id,
+                &internals_dir_by_mod,
+                &sdk_externs,
+                &mut plan,
+                &mut visited,
+            )
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
 }

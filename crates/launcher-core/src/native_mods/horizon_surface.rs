@@ -424,6 +424,14 @@ pub fn evaluate_uses_verdict(
     }
 }
 
+/// Returns `true` when `uses.json` parses cleanly and contains any `game:*` entry ID
+/// (including JSON-escaped spellings such as `game\u003afn:...`).
+pub fn uses_json_mentions_game(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<UsesFile>(bytes)
+        .map(|u| u.entries.iter().any(|e| e.id.starts_with("game:")))
+        .unwrap_or(false)
+}
+
 // ================================================================================================
 // Build-data schemas (`functions.json`, `internals.json`, `loops.json`)
 // ================================================================================================
@@ -892,12 +900,66 @@ pub fn evaluate_game_code_verdict(
         };
     }
 
-    // Attempt to fetch the mod's pinned build-data for signature comparison (non-fatal if unavailable).
-    let old_data = fetch_sdk_index(data_root, &target_sdk.engine, &made_for)
-        .ok()
-        .and_then(|old_sdk| ensure_build_data_dir(&old_sdk, cancel).ok())
-        .and_then(|dir| load_build_data(&dir, Some(&made_for)).ok());
+    let needs_old_data = !bundle.manifest.native.loop_rows.is_empty()
+        || !bundle.manifest.native.module_rows.is_empty()
+        || bundle
+            .manifest
+            .native
+            .bridge_rows
+            .iter()
+            .any(|b| b.kind == "INVOKE")
+        || bundle
+            .manifest
+            .native
+            .mixin_rows
+            .iter()
+            .any(|m| m.kind != "OVERWRITE");
 
+    let old_data_loaded: Option<Result<BuildData>> = if needs_old_data {
+        Some(fetch_sdk_index(data_root, &target_sdk.engine, &made_for).and_then(|old_sdk| {
+            let dir = ensure_build_data_dir(&old_sdk, cancel)?;
+            load_build_data(&dir, Some(&made_for))
+        }))
+    } else {
+        None
+    };
+    let old_data_res: Option<Result<&BuildData, String>> = old_data_loaded
+        .as_ref()
+        .map(|r| r.as_ref().map_err(|e| format!("{e:#}")));
+
+    evaluate_game_code_verdict_inner(
+        bundle,
+        uses_raw_internals,
+        &target_sdk.index.build.game,
+        target_data,
+        surface,
+        old_data_res,
+    )
+}
+
+fn evaluate_game_code_verdict_inner(
+    bundle: &NativeModBundle,
+    uses_raw_internals: bool,
+    target_game: &str,
+    target_data: &BuildData,
+    surface: Option<&HorizonSurface>,
+    old_data_res: Option<Result<&BuildData, String>>,
+) -> CheckVerdict {
+    let made_for = bundle.manifest.native.engine_commit.clone();
+    if bundle.manifest.native.game != target_game {
+        return CheckVerdict::Exact {
+            made_for,
+            why: format!("game version {} != {}", bundle.manifest.native.game, target_game),
+        };
+    }
+    if uses_raw_internals {
+        return CheckVerdict::Exact {
+            made_for,
+            why: "raw horizon-internals dependency without [[internals]] declarations".into(),
+        };
+    }
+
+    let old_data = old_data_res.as_ref().and_then(|r| r.as_ref().ok().copied());
     let mut misfits = Vec::new();
     let mod_id = &bundle.manifest.id;
 
@@ -1038,20 +1100,33 @@ pub fn evaluate_game_code_verdict(
         }
     }
 
+    let mut uses_no_list: Option<CheckVerdict> = None;
     if let Some(surf) = surface
         && bundle.files.contains_key("uses.json")
-        && let CheckVerdict::DoesNotFit {
-            misfits: uses_misfits,
-            ..
-        } = evaluate_uses_verdict(bundle, surf, &target_data.game_fingerprints)
     {
-        misfits.extend(uses_misfits);
+        match evaluate_uses_verdict(bundle, surf, &target_data.game_fingerprints) {
+            CheckVerdict::DoesNotFit {
+                misfits: uses_misfits,
+                ..
+            } => misfits.extend(uses_misfits),
+            v @ CheckVerdict::NoList { .. } => {
+                uses_no_list = Some(v);
+            }
+            _ => {}
+        }
     }
 
-    if misfits.is_empty() {
-        CheckVerdict::Fits { made_for }
-    } else {
+    if !misfits.is_empty() {
         CheckVerdict::DoesNotFit { made_for, misfits }
+    } else if let Some(no_list) = uses_no_list {
+        no_list
+    } else if let Some(Err(err_msg)) = old_data_res {
+        CheckVerdict::Exact {
+            made_for,
+            why: format!("could not load pinned build-data for signature comparison: {err_msg}"),
+        }
+    } else {
+        CheckVerdict::Fits { made_for }
     }
 }
 
@@ -1248,6 +1323,22 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let target_commit = "b".repeat(40);
         let mod_commit = "a".repeat(40);
+        let old_sdk_dir = tmp.join("native/sdk/horizon").join(&mod_commit);
+        std::fs::create_dir_all(&old_sdk_dir).unwrap();
+        let old_sdk_json = serde_json::json!({
+            "schema": 1,
+            "package_format": 6,
+            "build": { "commit": mod_commit, "game": "26.4.1", "date": "2026-12-27" },
+            "toolchain": { "rust": "1.99.1" },
+            "mixins": { "rev": "e".repeat(40), "patch": "" },
+            "assets": {}
+        });
+        std::fs::write(
+            old_sdk_dir.join("sdk.json"),
+            serde_json::to_vec(&old_sdk_json).unwrap(),
+        )
+        .unwrap();
+
         let sdk = CachedSdk {
             index: SdkIndex {
                 schema: 1,
@@ -1341,8 +1432,61 @@ mod tests {
             None,
         );
         let cancel = NativeBuildCancellation::new();
-        let v = evaluate_game_code_verdict(&tmp, &ok_mod, false, &sdk, &data, None, &cancel);
-        assert!(matches!(v, CheckVerdict::Fits { .. }), "got {v:?}");
+        let v_missing_old =
+            evaluate_game_code_verdict(&tmp, &ok_mod, false, &sdk, &data, None, &cancel);
+        assert!(
+            matches!(&v_missing_old, CheckVerdict::Exact { why, .. } if why.contains("pinned build-data") && why.contains("build-data.tar.xz")),
+            "expected Exact when pinned build-data is unavailable, got {v_missing_old:?}"
+        );
+
+        let v_with_old = evaluate_game_code_verdict_inner(
+            &ok_mod,
+            false,
+            "26.4.1",
+            &data,
+            None,
+            Some(Ok(&data)),
+        );
+        assert!(matches!(v_with_old, CheckVerdict::Fits { .. }), "got {v_with_old:?}");
+
+        let mut drifted_old = data.clone();
+        drifted_old
+            .functions
+            .functions
+            .get_mut("horizon_client::game::Game::tick")
+            .unwrap()
+            .signature_hash = "sig_old".into();
+        let v_drifted = evaluate_game_code_verdict_inner(
+            &ok_mod,
+            false,
+            "26.4.1",
+            &data,
+            None,
+            Some(Ok(&drifted_old)),
+        );
+        assert!(matches!(v_drifted, CheckVerdict::DoesNotFit { .. }), "got {v_drifted:?}");
+
+        let overwrite_only = mk_bundle(
+            "ow",
+            &mod_commit,
+            "26.4.1",
+            NativeSection {
+                has_mixins: true,
+                mixin_rows: vec![MixinSpec {
+                    id: "tick".into(),
+                    target: "horizon_client::game::Game::tick".into(),
+                    kind: "OVERWRITE".into(),
+                    helper: "src/m.rs".into(),
+                    fingerprint: Some("f".repeat(64)),
+                    options: toml::Table::new(),
+                }],
+                ..Default::default()
+            },
+            None,
+        );
+        let v_ow =
+            evaluate_game_code_verdict(&tmp, &overwrite_only, false, &sdk, &data, None, &cancel);
+        assert!(matches!(v_ow, CheckVerdict::Fits { .. }), "got {v_ow:?}");
 
         let wrong_game = mk_bundle("wg", &mod_commit, "26.3", NativeSection { has_mixins: true, ..Default::default() }, None);
         assert!(matches!(
@@ -1374,5 +1518,53 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn evaluate_game_code_verdict_propagates_unusable_uses_json() {
+        let mod_commit = "a".repeat(40);
+        let data = BuildData {
+            commit: "b".repeat(40),
+            functions: FunctionIndex::default(),
+            internals: vec![],
+            loops: vec![],
+            game_fingerprints: HashMap::new(),
+        };
+        let surf = HorizonSurface::default();
+
+        let malformed = mk_bundle(
+            "bad",
+            &mod_commit,
+            "26.4.1",
+            NativeSection::default(),
+            Some(b"{not valid json"),
+        );
+        assert!(matches!(
+            evaluate_game_code_verdict_inner(&malformed, false, "26.4.1", &data, Some(&surf), None),
+            CheckVerdict::NoList { why: Some(NoListReason::Unreadable), .. }
+        ));
+
+        let newer = mk_bundle(
+            "new",
+            &mod_commit,
+            "26.4.1",
+            NativeSection::default(),
+            Some(br#"{"schema":2,"entries":[]}"#),
+        );
+        assert!(matches!(
+            evaluate_game_code_verdict_inner(&newer, false, "26.4.1", &data, Some(&surf), None),
+            CheckVerdict::NoList { why: Some(NoListReason::NewerSchema), .. }
+        ));
+    }
+
+    #[test]
+    fn uses_json_mentions_game_decodes_json_escapes() {
+        assert!(uses_json_mentions_game(
+            br#"{"schema":1,"entries":[{"id":"game\u003afn:horizon_client::foo","hash":"h"}]}"#
+        ));
+        assert!(!uses_json_mentions_game(
+            br#"{"schema":1,"entries":[{"id":"fn:mod_api::bar","hash":"h"}]}"#
+        ));
+        assert!(!uses_json_mentions_game(b"{invalid"));
     }
 }

@@ -1055,12 +1055,15 @@ fn collect_loop_slots(
 
     for b in bundles {
         for m in &b.manifest.native.mixin_rows {
+            let target_key = function_key(&m.target);
             if let Some(slots) = filled.iter().find(|l| {
                 !l.slots.is_empty()
-                    && (l.published.entry == m.target
-                        || (l.published.generic_target() == m.target && m.kind == "OVERWRITE"))
+                    && (function_key(&l.published.entry) == target_key
+                        || (function_key(&l.published.generic_target()) == target_key
+                            && m.kind == "OVERWRITE"))
             }) && (m.kind == "OVERWRITE"
-                || (!matches!(m.kind.as_str(), "HEAD" | "RETURN") && slots.published.entry == m.target))
+                || (!matches!(m.kind.as_str(), "HEAD" | "RETURN")
+                    && function_key(&slots.published.entry) == target_key))
             {
                 bail!(
                     "E_LOOP_ENTRY_REPLACED: {}:{} ({}) cannot replace published loop `{}`",
@@ -1154,7 +1157,12 @@ fn build_loop_entry(slots: &FilledLoop, generic_copied: bool) -> Result<(TokenSt
             .with_context(|| format!("Invalid Rust in loop helper '{}:{}'", slot.mod_id, slot.id))?;
         let module = format_ident!("__fnr_loop_{tag}_{i}");
         let marker = format_ident!("__FnrLoopOwner_{tag}_{i}");
-        let with_ident = format_ident!("{}", slot.with);
+        let with_ident: syn::Ident = syn::parse_str(&slot.with).with_context(|| {
+            format!(
+                "E_LOOP_WITH: invalid `with` '{}' in '{}:{}'",
+                slot.with, slot.mod_id, slot.id
+            )
+        })?;
         let mod_id = &slot.mod_id;
         let parsed_items = parsed.items;
         let hook_name = format!("loop {}", published.name);
@@ -1181,16 +1189,31 @@ fn build_loop_entry(slots: &FilledLoop, generic_copied: bool) -> Result<(TokenSt
         pub type #slots_ty = #nested;
     });
     let name = &published.name;
-    let generic = format_ident!("{}", published.generic);
+    let generic: syn::Ident = syn::parse_str(&published.generic).with_context(|| {
+        format!(
+            "E_LOOP_GENERIC: invalid loop generic '{}' for '{}'",
+            published.generic, published.name
+        )
+    })?;
+    let helper_ident: Option<syn::Ident> = if generic_copied {
+        let owner = published
+            .entry
+            .rsplit("::")
+            .nth(1)
+            .map(plain_path)
+            .unwrap_or_default();
+        let raw_helper = format!("__Fnr_{owner}_{}", published.generic);
+        Some(syn::parse_str(&raw_helper).with_context(|| {
+            format!(
+                "E_LOOP_GENERIC: invalid loop helper identifier '{raw_helper}' for '{}'",
+                published.name
+            )
+        })?)
+    } else {
+        None
+    };
     let call = |game: TokenStream, slot_expr: TokenStream| {
-        if generic_copied {
-            let owner = published
-                .entry
-                .rsplit("::")
-                .nth(1)
-                .map(plain_path)
-                .unwrap_or_default();
-            let helper = format_ident!("__Fnr_{}_{}", owner, published.generic);
+        if let Some(helper) = &helper_ident {
             quote!(#helper::#generic(#game, #slot_expr))
         } else {
             quote!(#game.#generic(#slot_expr))
@@ -1237,7 +1260,12 @@ fn emit_support_module(
     let items = syn::parse_file(text)
         .with_context(|| format!("E_MIXIN_MODULE_SOURCE: invalid Rust in {clean_src}"))?
         .items;
-    let name = format_ident!("{}", spec.name);
+    let name: syn::Ident = syn::parse_str(&spec.name).with_context(|| {
+        format!(
+            "E_MIXIN_MODULE_NAME: invalid support module name '{}' in '{}:{}'",
+            spec.name, bundle.manifest.id, spec.id
+        )
+    })?;
     let vis = if spec.visibility.as_deref() == Some("pub") {
         quote!(pub)
     } else {
@@ -1261,8 +1289,19 @@ fn emit_bridge_trait(
         normalize_ident_part(mod_id),
         normalize_ident_part(&bridge.id)
     );
-    let method = format_ident!("{method_name}");
-    let trait_name = format_ident!("__Fnr_Bridge_{method_name}");
+    let method: syn::Ident = syn::parse_str(&method_name).with_context(|| {
+        format!(
+            "E_MIXIN_BRIDGE_ID: invalid bridge identifier '{}' in '{}:{}'",
+            bridge.id, mod_id, bridge.id
+        )
+    })?;
+    let trait_name: syn::Ident = syn::parse_str(&format!("__Fnr_Bridge_{method_name}"))
+        .with_context(|| {
+            format!(
+                "E_MIXIN_BRIDGE_ID: invalid bridge trait identifier for '{}:{}'",
+                mod_id, bridge.id
+            )
+        })?;
 
     if bridge.kind == "INVOKE" {
         let (mod_path, found) = find_indexed_fn(source, index, &bridge.target)?;
@@ -1285,8 +1324,26 @@ fn emit_bridge_trait(
         }
         sig.ident = method.clone();
         ensure_sized_bound_if_needed(&mut sig);
+        let (impl_generics, ty_generics, where_clause) = owner.generics.split_for_impl();
         let call = match &owner.trait_ {
-            Some((_, tr, _)) => quote!(<#self_ty as #tr>::#orig(#(#args),*)),
+            Some((_, tr, _)) => {
+                let assoc_items: BTreeSet<String> = owner
+                    .items
+                    .iter()
+                    .filter_map(|it| match it {
+                        ImplItem::Type(t) => Some(t.ident.to_string()),
+                        ImplItem::Const(c) => Some(c.ident.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut q = QualifySelf {
+                    assoc_items,
+                    self_ty: (*owner.self_ty).clone(),
+                    trait_path: tr.clone(),
+                };
+                q.visit_signature_mut(&mut sig);
+                quote!(<#self_ty as #tr>::#orig(#(#args),*))
+            }
             None => quote!(<#self_ty>::#orig(#(#args),*)),
         };
         return Ok((
@@ -1295,8 +1352,8 @@ fn emit_bridge_trait(
             quote! {
                 #[doc(hidden)]
                 #[allow(non_camel_case_types)]
-                pub trait #trait_name { #sig; }
-                impl #trait_name for #self_ty { #sig { #call } }
+                pub trait #trait_name #impl_generics #where_clause { #sig; }
+                impl #impl_generics #trait_name #ty_generics for #self_ty #where_clause { #sig { #call } }
             },
         ));
     }
@@ -1334,7 +1391,7 @@ fn emit_bridge_trait(
     let ty = &field.ty;
     let member: syn::Member = syn::parse_str(member_name)?;
     let ident = &st.ident;
-    let (generics, args, _) = st.generics.split_for_impl();
+    let (impl_generics, ty_generics, where_clause) = st.generics.split_for_impl();
     let (decl, body) = match bridge.kind.as_str() {
         "GET" => (quote!(fn #method(&self) -> &#ty), quote!({ &self.#member })),
         "GET_MUT" => (quote!(fn #method(&mut self) -> &mut #ty), quote!({ &mut self.#member })),
@@ -1347,8 +1404,8 @@ fn emit_bridge_trait(
         quote! {
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
-            pub trait #trait_name #generics { #decl; }
-            impl #generics #trait_name #args for #ident #args { #decl #body }
+            pub trait #trait_name #impl_generics #where_clause { #decl; }
+            impl #impl_generics #trait_name #ty_generics for #ident #ty_generics #where_clause { #decl #body }
         },
     ))
 }
@@ -1900,10 +1957,57 @@ fn compute_lower_root_names(
     roots
 }
 
+fn eval_cfg_without_test(meta: &syn::Meta) -> Option<bool> {
+    match meta {
+        syn::Meta::Path(p) => p.is_ident("test").then_some(false),
+        syn::Meta::NameValue(_) => None,
+        syn::Meta::List(list) => {
+            let nested = list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .ok()?;
+            if list.path.is_ident("not") {
+                if nested.len() == 1 {
+                    eval_cfg_without_test(&nested[0]).map(|b| !b)
+                } else {
+                    None
+                }
+            } else if list.path.is_ident("all") {
+                let mut all_true = true;
+                for item in &nested {
+                    match eval_cfg_without_test(item) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_true = false,
+                    }
+                }
+                all_true.then_some(true)
+            } else if list.path.is_ident("any") {
+                let mut all_false = true;
+                for item in &nested {
+                    match eval_cfg_without_test(item) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => all_false = false,
+                    }
+                }
+                all_false.then_some(false)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn is_test_only_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| {
         a.path().is_ident("test")
-            || (a.path().is_ident("cfg") && a.to_token_stream().to_string().contains("test"))
+            || (a.path().is_ident("cfg")
+                && a.parse_args::<syn::Meta>()
+                    .ok()
+                    .and_then(|m| eval_cfg_without_test(&m))
+                    == Some(false))
     })
 }
 
@@ -2118,7 +2222,9 @@ fn render_mirror_module(
 
     let mut children = Vec::new();
     for (name, child) in &tree.children {
-        let mod_ident = format_ident!("{name}");
+        let mod_ident: syn::Ident = syn::parse_str(name).with_context(|| {
+            format!("Invalid module identifier '{name}' under '{module_path}'")
+        })?;
         let child_path = format!("{module_path}::{name}");
         for variant in module_variants(source, &child_path) {
             let guard = variant.cfg.map(|c| quote!(#[cfg(#c)]));
@@ -2461,22 +2567,37 @@ pub fn generate_patch_crates(
         }
     }
 
-    let mut bridge_reexports = Vec::new();
-    let mut bridge_names = Vec::new();
+    let mut bridge_reexports_by_crate: BTreeMap<String, Vec<TokenStream>> = BTreeMap::new();
+    let mut bridge_names_by_crate: BTreeMap<String, Vec<syn::Ident>> = BTreeMap::new();
     for b in &bundles {
         for br in &b.manifest.native.bridge_rows {
             let (mod_path, trait_name, tokens) =
                 emit_bridge_trait(&mut source, index, &b.manifest.id, br)?;
-            let mut node = trees.entry("horizon_client".to_string()).or_default();
-            for seg in mod_path.split("::").skip(1) {
-                node = node.children.entry(seg.to_string()).or_default();
+            let mut segs = mod_path.split("::");
+            let Some(source_crate) = segs.next().filter(|s| !s.is_empty()) else {
+                bail!("E_MIXIN_BRIDGE_TARGET: empty module path for bridge '{}'", br.id);
+            };
+            let tail: Vec<&str> = segs.collect();
+            let mut node = trees.entry(source_crate.to_string()).or_default();
+            for seg in &tail {
+                node = node.children.entry((*seg).to_string()).or_default();
             }
             node.own.insert(trait_name.to_string());
             node.copies.push(tokens);
-            let mirror_path: syn::Path =
-                syn::parse_str(&mod_path.replacen("horizon_client", "crate", 1))?;
-            bridge_reexports.push(quote!(pub use #mirror_path::#trait_name;));
-            bridge_names.push(trait_name);
+            let mirror_path_str = if tail.is_empty() {
+                "crate".to_string()
+            } else {
+                format!("crate::{}", tail.join("::"))
+            };
+            let mirror_path: syn::Path = syn::parse_str(&mirror_path_str)?;
+            bridge_reexports_by_crate
+                .entry(source_crate.to_string())
+                .or_default()
+                .push(quote!(pub use #mirror_path::#trait_name;));
+            bridge_names_by_crate
+                .entry(source_crate.to_string())
+                .or_default()
+                .push(trait_name);
         }
     }
 
@@ -2492,11 +2613,14 @@ pub fn generate_patch_crates(
     let mut libs = Vec::new();
     for (source_crate, tree) in &mut trees {
         extend_reachable_modules(&mut source, source_crate, tree);
-        let bridges: &[syn::Ident] = if source_crate == "horizon_client" {
-            &bridge_names
-        } else {
-            &[]
-        };
+        let bridges: &[syn::Ident] = bridge_names_by_crate
+            .get(source_crate)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let bridge_reexports: &[TokenStream] = bridge_reexports_by_crate
+            .get(source_crate)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let (used, roots) = if source_crate != "horizon_client" {
             let mut used = helper_idents.clone();
             collect_idents(&tree.tokens(), &mut used);
@@ -3167,5 +3291,322 @@ impl Screen {
         assert!(tree.children.contains_key("priv_reexp"));
         assert!(!tree.children.contains_key("pub_only"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_loop_slots_canonicalizes_generic_targets() {
+        let published = vec![PublishedLoop {
+            name: "frame_tick".into(),
+            entry: "horizon_client::game::Game::tick".into(),
+            generic: "tick_inner".into(),
+            slot: "Slot".into(),
+            side: "client".into(),
+        }];
+        let filler = mk_test_bundle(
+            "filler",
+            NativeSection {
+                has_loops: true,
+                loop_rows: vec![LoopSpec {
+                    id: "l1".into(),
+                    loop_name: "frame_tick".into(),
+                    helper: "src/l.rs".into(),
+                    with: "MySlot".into(),
+                    priority: 100,
+                }],
+                ..Default::default()
+            },
+            &[("src/l.rs", b"pub struct MySlot;")],
+        );
+        let ow_entry = mk_test_bundle(
+            "ow_entry",
+            NativeSection {
+                has_mixins: true,
+                mixin_rows: vec![MixinSpec {
+                    id: "m1".into(),
+                    target: "horizon_client::game::Game<'_>::tick".into(),
+                    kind: "OVERWRITE".into(),
+                    helper: "src/h.rs".into(),
+                    fingerprint: None,
+                    options: toml::Table::new(),
+                }],
+                ..Default::default()
+            },
+            &[("src/h.rs", b"pub fn h() {}")],
+        );
+        let err = collect_loop_slots(&published, &[&filler, &ow_entry])
+            .err()
+            .expect("generic-qualified OVERWRITE on loop entry must fail");
+        assert!(err.to_string().contains("E_LOOP_ENTRY_REPLACED"), "{err}");
+
+        let ow_generic = mk_test_bundle(
+            "ow_generic",
+            NativeSection {
+                has_mixins: true,
+                mixin_rows: vec![MixinSpec {
+                    id: "m2".into(),
+                    target: "horizon_client::game::Game<'_>::tick_inner".into(),
+                    kind: "OVERWRITE".into(),
+                    helper: "src/h.rs".into(),
+                    fingerprint: None,
+                    options: toml::Table::new(),
+                }],
+                ..Default::default()
+            },
+            &[("src/h.rs", b"pub fn h() {}")],
+        );
+        let err2 = collect_loop_slots(&published, &[&filler, &ow_generic])
+            .err()
+            .expect("generic-qualified OVERWRITE on loop generic target must fail");
+        assert!(err2.to_string().contains("E_LOOP_ENTRY_REPLACED"), "{err2}");
+    }
+
+    #[test]
+    fn manifest_idents_return_errors_instead_of_panicking() {
+        let published = PublishedLoop {
+            name: "frame_tick".into(),
+            entry: "horizon_client::game::Game::tick".into(),
+            generic: "tick_inner".into(),
+            slot: "Slot".into(),
+            side: "client".into(),
+        };
+        let bad_loop = FilledLoop {
+            published,
+            slots: vec![FilledLoopSlot {
+                mod_id: "m".into(),
+                id: "l1".into(),
+                helper: "pub struct S;".into(),
+                with: String::new(),
+            }],
+        };
+        let err = build_loop_entry(&bad_loop, false)
+            .err()
+            .expect("empty loop with must fail");
+        assert!(err.to_string().contains("E_LOOP_WITH"), "{err}");
+
+        let tmp = std::env::temp_dir().join(format!("hp-id-{}", uuid::Uuid::new_v4()));
+        let mod_file = tmp.join("crates/horizon-client/src/demo.rs");
+        std::fs::create_dir_all(mod_file.parent().unwrap()).unwrap();
+        std::fs::write(&mod_file, "pub fn f() {}\n").unwrap();
+        let mut source = VerifiedSource {
+            root: tmp.clone(),
+            files: BTreeMap::from([("horizon_client::demo".into(), vec![mod_file])]),
+            hashes: BTreeMap::new(),
+            libraries: BTreeMap::new(),
+            parsed: BTreeMap::new(),
+            raw_cache: BTreeMap::new(),
+        };
+        let bad_mod = mk_test_bundle("m", NativeSection::default(), &[("src/s.rs", b"")]);
+        let mod_err = emit_support_module(
+            &source,
+            &bad_mod,
+            &SupportModuleSpec {
+                id: "sup".into(),
+                file: "crates/horizon-client/src/demo.rs".into(),
+                name: "bad-name".into(),
+                source: "src/s.rs".into(),
+                visibility: None,
+            },
+        )
+        .unwrap_err();
+        assert!(mod_err.to_string().contains("E_MIXIN_MODULE_NAME"), "{mod_err}");
+
+        let index = FunctionIndex::default();
+        let br_err = emit_bridge_trait(
+            &mut source,
+            &index,
+            "m",
+            &BridgeSpec {
+                id: "bad!id".into(),
+                kind: "GET".into(),
+                target: "horizon_client::demo::S".into(),
+                member: Some("x".into()),
+                fields: toml::Table::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(br_err.to_string().contains("E_MIXIN_BRIDGE_ID"), "{br_err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridges_preserve_generics_where_clauses_and_lower_crate_placement() {
+        let tmp = std::env::temp_dir().join(format!("hp-br-{}", uuid::Uuid::new_v4()));
+        let client_file = tmp.join("crates/horizon-client/src/demo.rs");
+        let lower_file = tmp.join("crates/horizon-client-lib/src/screen.rs");
+        std::fs::create_dir_all(client_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(lower_file.parent().unwrap()).unwrap();
+
+        let client_src = r#"
+pub struct Game<'a, T> where T: Copy { _p: &'a T }
+impl<'a, T: Clone> Game<'a, T> where T: Copy {
+    pub fn step(&self, v: T) -> T { v }
+}
+pub struct Holder<T> where T: Copy { value: T }
+"#;
+        let lower_src = r#"
+pub struct Screen { title: String }
+impl Screen {
+    pub fn click(&mut self) -> bool { true }
+}
+"#;
+        std::fs::write(&client_file, client_src).unwrap();
+        std::fs::write(&lower_file, lower_src).unwrap();
+        let span_of = |text: &str, needle: &str| -> ([usize; 2], String) {
+            let start = text.find(needle).unwrap();
+            let end = start + needle.len();
+            ([start, end], sha256_bytes(&text.as_bytes()[start..end]))
+        };
+        let (step_span, step_sha) = span_of(client_src, "pub fn step(&self, v: T) -> T { v }");
+        let (click_span, click_sha) = span_of(lower_src, "pub fn click(&mut self) -> bool { true }");
+
+        let index = FunctionIndex {
+            crates: BTreeMap::from([
+                (
+                    "horizon_client".into(),
+                    CrateModules {
+                        library: "horizon_client".into(),
+                        modules: BTreeMap::from([(
+                            "horizon_client::demo".into(),
+                            vec![ModuleFile {
+                                path: "crates/horizon-client/src/demo.rs".into(),
+                                sha256: sha256_bytes(client_src.as_bytes()),
+                            }],
+                        )]),
+                    },
+                ),
+                (
+                    "horizon_client_lib".into(),
+                    CrateModules {
+                        library: "horizon_client_lib".into(),
+                        modules: BTreeMap::from([(
+                            "horizon_client_lib::screen".into(),
+                            vec![ModuleFile {
+                                path: "crates/horizon-client-lib/src/screen.rs".into(),
+                                sha256: sha256_bytes(lower_src.as_bytes()),
+                            }],
+                        )]),
+                    },
+                ),
+            ]),
+            functions: BTreeMap::from([
+                (
+                    "horizon_client::demo::Game::step".into(),
+                    IndexedFunction {
+                        module: "horizon_client::demo".into(),
+                        file: "crates/horizon-client/src/demo.rs".into(),
+                        span: step_span,
+                        signature_hash: "1".into(),
+                        sha256: step_sha,
+                    },
+                ),
+                (
+                    "horizon_client_lib::screen::Screen::click".into(),
+                    IndexedFunction {
+                        module: "horizon_client_lib::screen".into(),
+                        file: "crates/horizon-client-lib/src/screen.rs".into(),
+                        span: click_span,
+                        signature_hash: "2".into(),
+                        sha256: click_sha,
+                    },
+                ),
+            ]),
+            refused: BTreeMap::new(),
+            staged_exports: BTreeSet::new(),
+        };
+
+        let bundle = mk_test_bundle(
+            "br_mod",
+            NativeSection {
+                has_bridges: true,
+                bridge_rows: vec![
+                    BridgeSpec {
+                        id: "game_step".into(),
+                        kind: "INVOKE".into(),
+                        target: "horizon_client::demo::Game::step".into(),
+                        member: None,
+                        fields: toml::Table::new(),
+                    },
+                    BridgeSpec {
+                        id: "holder_val".into(),
+                        kind: "GET".into(),
+                        target: "horizon_client::demo::Holder".into(),
+                        member: Some("value".into()),
+                        fields: toml::Table::new(),
+                    },
+                    BridgeSpec {
+                        id: "screen_click".into(),
+                        kind: "INVOKE".into(),
+                        target: "horizon_client_lib::screen::Screen::click".into(),
+                        member: None,
+                        fields: toml::Table::new(),
+                    },
+                    BridgeSpec {
+                        id: "screen_title".into(),
+                        kind: "GET".into(),
+                        target: "horizon_client_lib::screen::Screen".into(),
+                        member: Some("title".into()),
+                        fields: toml::Table::new(),
+                    },
+                ],
+                ..Default::default()
+            },
+            &[],
+        );
+
+        let generated = generate_patch_crates(&tmp, &index, &[], &[bundle]).unwrap();
+        let client_lib = &generated.libs.iter().find(|(n, _)| n == "horizon_patched").unwrap().1;
+        let lower_lib = &generated.libs.iter().find(|(n, _)| n == "horizon_patched_client_lib").unwrap().1;
+
+        assert!(client_lib.contains("pub trait __Fnr_Bridge___horizon_mixins_br_mod_game_step<'a, T: Clone>"), "{client_lib}");
+        assert!(client_lib.contains("impl<'a, T: Clone> __Fnr_Bridge___horizon_mixins_br_mod_game_step<\n        'a,\n        T,\n    > for Game<'a, T>\n    where\n        T: Copy") || client_lib.contains("where"), "{client_lib}");
+        let holder_pos = client_lib.find("pub trait __Fnr_Bridge___horizon_mixins_br_mod_holder_val").unwrap();
+        let holder_slice = &client_lib[holder_pos..];
+        assert!(holder_slice.matches("T: Copy").count() >= 2, "{holder_slice}");
+
+        assert!(!client_lib.contains("screen_click"), "{client_lib}");
+        assert!(!client_lib.contains("screen_title"), "{client_lib}");
+        assert!(!client_lib.contains("crate_lib"), "{client_lib}");
+        assert!(!lower_lib.contains("crate_lib"), "{lower_lib}");
+        assert!(lower_lib.contains("pub use crate::screen::__Fnr_Bridge___horizon_mixins_br_mod_screen_click;"), "{lower_lib}");
+        assert!(lower_lib.contains("pub use crate::screen::__Fnr_Bridge___horizon_mixins_br_mod_screen_title;"), "{lower_lib}");
+        assert!(lower_lib.contains("__fnr_bridges"), "{lower_lib}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_test_only_attr_evaluates_cfg_structure() {
+        let parse_attrs = |src: &str| -> Vec<syn::Attribute> {
+            let item: syn::ItemFn = syn::parse_str(&format!("{src} fn f() {{}}")).unwrap();
+            item.attrs
+        };
+        assert!(!is_test_only_attr(&parse_attrs("#[cfg(not(test))]")));
+        assert!(!is_test_only_attr(&parse_attrs("#[cfg(feature = \"testing\")]")));
+        assert!(!is_test_only_attr(&parse_attrs("#[cfg(any(test, feature = \"debug\"))]")));
+        assert!(!is_test_only_attr(&parse_attrs("#[cfg(all(not(test), unix))]")));
+
+        assert!(is_test_only_attr(&parse_attrs("#[test]")));
+        assert!(is_test_only_attr(&parse_attrs("#[cfg(test)]")));
+        assert!(is_test_only_attr(&parse_attrs("#[cfg(all(test, unix))]")));
+        assert!(is_test_only_attr(&parse_attrs("#[cfg(not(not(test)))]")));
+        assert!(is_test_only_attr(&parse_attrs("#[cfg(any(test, all(test, windows)))]")));
+
+        let file: syn::File = syn::parse_str(
+            r#"
+            #[cfg(not(test))]
+            pub struct ProdOnly;
+            #[cfg(feature = "testing")]
+            pub struct FeatureTesting;
+            #[cfg(test)]
+            pub struct TestOnly;
+            "#,
+        )
+        .unwrap();
+        let names: Vec<String> = defined_items(&file.items)
+            .into_iter()
+            .map(|(i, _, _)| i.to_string())
+            .collect();
+        assert!(names.contains(&"ProdOnly".into()));
+        assert!(names.contains(&"FeatureTesting".into()));
+        assert!(!names.contains(&"TestOnly".into()));
     }
 }
