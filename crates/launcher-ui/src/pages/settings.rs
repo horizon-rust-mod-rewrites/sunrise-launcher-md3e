@@ -239,16 +239,30 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .child(
                                 MaterialButton::new("relocate-data-btn")
                                     .variant(ButtonVariant::Outlined)
+                                    .disabled(
+                                        app.service.has_running_processes()
+                                            || app.is_duplicating_instance
+                                            || app.is_downloading
+                                            || app.is_building_native
+                                            || app.is_preparing,
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let dst = this.relocate_input.read(cx).value().trim().to_string();
-                                        if dst.is_empty() {
+                                        let raw = this.relocate_input.read(cx).value().to_string();
+                                        let cleaned = launcher_core::mc_install::clean_user_path(&raw);
+                                        if cleaned.as_os_str().is_empty() {
                                             this.set_status("Enter a destination folder path first.", cx);
                                             return;
                                         }
-                                        match this.service.location.relocate_to(std::path::Path::new(&dst)) {
+                                        match this.service.relocate_data_folder(&cleaned) {
                                             Ok(()) => {
                                                 this.refresh_storage_cache();
-                                                this.set_status(format!("Relocated data folder to {dst}"), cx);
+                                                this.refresh_worlds_cache();
+                                                this.refresh_installed_mods_cache();
+                                                this.refresh_native_status_cache();
+                                                this.set_status(
+                                                    format!("Relocated data folder to {}", cleaned.display()),
+                                                    cx,
+                                                );
                                             }
                                             Err(e) => this.set_status(format!("Relocate failed: {e}"), cx),
                                         }

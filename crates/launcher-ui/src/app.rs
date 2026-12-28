@@ -89,6 +89,7 @@ pub struct LauncherApp {
     pub server_tab: String,
     pub selected_server_idx: usize,
     pub is_downloading: bool,
+    pub is_refreshing_releases: bool,
     pub is_building_native: bool,
     pub is_checking_native: bool,
     pub native_build_step: Option<String>,
@@ -99,6 +100,7 @@ pub struct LauncherApp {
     pub is_uploading_log: bool,
     pub is_preparing: bool,
     pub is_installing_mod: bool,
+    pub is_duplicating_instance: bool,
     pub is_checking_launcher_update: bool,
     pub is_updating_launcher: bool,
     pub available_launcher_update: Option<launcher_core::self_update::LauncherUpdateInfo>,
@@ -172,6 +174,7 @@ impl LauncherApp {
             server_tab: "overview".into(),
             selected_server_idx: 0,
             is_downloading: false,
+            is_refreshing_releases: false,
             is_building_native: false,
             is_checking_native: false,
             native_build_step: None,
@@ -182,6 +185,7 @@ impl LauncherApp {
             is_uploading_log: false,
             is_preparing: false,
             is_installing_mod: false,
+            is_duplicating_instance: false,
             is_checking_launcher_update: false,
             is_updating_launcher: false,
             available_launcher_update: None,
@@ -267,6 +271,21 @@ impl LauncherApp {
         cx.notify();
     }
 
+    fn maybe_close_after_launch(&mut self, cx: &mut Context<Self>) {
+        if !self.service.settings.close_launcher_on_play {
+            return;
+        }
+        if !self.service.active_servers.is_empty() {
+            self.set_status(
+                "Game started (keeping launcher open while dedicated server(s) are running).",
+                cx,
+            );
+            return;
+        }
+        let _ = self.service.save_all();
+        cx.quit();
+    }
+
     /// Launches an instance whose base build is already installed, triggering a non-blocking
     /// background native mod build first if enabled native mods require compilation.
     pub fn launch_ready_instance(
@@ -293,9 +312,82 @@ impl LauncherApp {
                     "Game process started! Live output is streaming to Console.",
                     cx,
                 );
+                self.maybe_close_after_launch(cx);
             }
             Err(err) => self.set_status(format!("Launch error: {err}"), cx),
         }
+    }
+
+    /// Fetches live release metadata for an engine on a background OS thread without blocking the UI.
+    pub fn start_background_refresh_releases(
+        &mut self,
+        engine_id: EngineId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_refreshing_releases {
+            self.set_status("Release refresh is already in progress...", cx);
+            return;
+        }
+        let Some(adapter) = self.service.engines.get(&engine_id) else {
+            self.set_status(format!("Engine '{}' is not registered.", engine_id), cx);
+            return;
+        };
+        let repo_url = adapter.repository_url().to_string();
+        self.is_refreshing_releases = true;
+        self.set_status(format!("Refreshing releases for {engine_id}..."), cx);
+
+        let engine_for_thread = engine_id.clone();
+        let (tx, rx) =
+            std::sync::mpsc::channel::<Result<Vec<launcher_core::builds::GameBuild>, String>>();
+        std::thread::spawn(move || {
+            let outcome = (|| -> anyhow::Result<Vec<launcher_core::builds::GameBuild>> {
+                launcher_core::security::verify_safe_url(&repo_url)?;
+                launcher_core::net::fetch_engine_releases(&repo_url, &engine_for_thread)
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_refreshing_releases = false;
+                            match result {
+                                Ok(fetched) => {
+                                    let count = fetched.len();
+                                    app.service.builds.upsert_builds(fetched);
+                                    let _ = app.service.save_all();
+                                    app.refresh_native_status_cache();
+                                    app.set_status(
+                                        format!("Refreshed {count} release(s) for {engine_id}."),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => {
+                                    app.set_status(format!("Refresh failed: {err}"), cx);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_refreshing_releases = false;
+                            app.set_status("Release refresh worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     /// Runs GitHub Release download, SHA-256 verification, and archive extraction on a background
@@ -339,20 +431,22 @@ impl LauncherApp {
         let repo_url = adapter.repository_url().to_string();
         let engine_id = instance.engine.clone();
         let channel = instance.channel;
+        let pinned_version = instance.pinned_version.clone();
         let data_root = self.service.data_root();
 
         self.is_downloading = true;
         self.set_status(
-            format!("Downloading & SHA-256 verifying latest {} build in background...", engine_id),
+            format!("Downloading & SHA-256 verifying {} build in background...", engine_id),
             cx,
         );
 
         let (tx, rx) = std::sync::mpsc::channel::<Result<DownloadedBuild, String>>();
         std::thread::spawn(move || {
-            let outcome = launcher_core::net::download_latest_engine_build(
+            let outcome = launcher_core::net::download_engine_build(
                 &repo_url,
                 &engine_id,
                 channel,
+                pinned_version.as_deref(),
                 &data_root,
             )
             .map_err(|e| e.to_string());
@@ -383,8 +477,8 @@ impl LauncherApp {
                                             binary_path: Some(dl.binary_path.clone()),
                                             download_url: Some(dl.download_url.clone()),
                                             sha256: Some(dl.sha256.clone()),
-                                            commit: None,
-                                            published_at: None,
+                                            commit: dl.commit.clone(),
+                                            published_at: dl.published_at,
                                         },
                                     ]);
                                     if let Some(inst_mut) = app
@@ -431,6 +525,86 @@ impl LauncherApp {
                         let _ = this.update(cx, |app, cx| {
                             app.is_downloading = false;
                             app.set_status("Download worker exited unexpectedly.", cx);
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_background_instance_duplicate(
+        &mut self,
+        instance_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_duplicating_instance {
+            self.set_status("An instance duplication is already in progress...", cx);
+            return;
+        }
+        let (src_name, src_dir, dup) = match self.service.prepare_instance_duplicate(&instance_id) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.set_status(format!("Duplicate failed: {e}"), cx);
+                return;
+            }
+        };
+        let dst_dir = dup.game_dir.clone();
+        let dst_dir_worker = dst_dir.clone();
+        self.is_duplicating_instance = true;
+        self.set_status(format!("Duplicating '{}' in background...", src_name), cx);
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        std::thread::spawn(move || {
+            let res = LauncherService::copy_instance_files(&src_dir, &dst_dir_worker)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+
+        let mut pending_dup = Some(dup);
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(copy_res) => {
+                        let dup = pending_dup.take();
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_duplicating_instance = false;
+                            match (copy_res, dup) {
+                                (Ok(()), Some(dup)) => match app.service.commit_duplicated_instance(&src_name, dup) {
+                                    Ok(committed) => {
+                                        app.mods_page = 0;
+                                        app.live_modrinth_results.clear();
+                                        app.last_native_check = None;
+                                        app.refresh_worlds_cache();
+                                        app.refresh_installed_mods_cache();
+                                        app.refresh_storage_cache();
+                                        app.set_status(
+                                            format!("Duplicated instance as '{}'.", committed.name),
+                                            cx,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let _ = std::fs::remove_dir_all(&dst_dir);
+                                        app.set_status(format!("Duplicate failed: {e}"), cx);
+                                    }
+                                },
+                                (Err(e), _) => app.set_status(format!("Duplicate failed: {e}"), cx),
+                                (Ok(()), None) => app.set_status("Duplicate failed: missing staged metadata.", cx),
+                            }
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.is_duplicating_instance = false;
+                            let _ = std::fs::remove_dir_all(&dst_dir);
+                            app.set_status("Instance duplication worker exited unexpectedly.", cx);
                         });
                         break;
                     }
@@ -571,6 +745,7 @@ impl LauncherApp {
                                                     ),
                                                     cx,
                                                 );
+                                                app.maybe_close_after_launch(cx);
                                             }
                                             Err(err) => {
                                                 app.set_status(format!("Launch error: {err}"), cx)

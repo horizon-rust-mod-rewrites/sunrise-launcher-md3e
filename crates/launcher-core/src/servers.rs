@@ -118,28 +118,99 @@ impl ManagedServer {
         format!("127.0.0.1:{}", self.settings.port)
     }
 
-    /// Writes `eula.txt` and `server.toml` inside `self.server_dir` so `sunrise-server` uses
-    /// the configured port, MOTD, game mode, difficulty, and offline `online_mode` setting.
+    /// Writes `eula.txt`, `server.toml` (matching the exact upstream `horizon-server` /
+    /// `sunrise-server` schema), and `server.properties` inside `self.server_dir`.
     pub fn write_config_files(&self) -> Result<()> {
+        self.write_config_files_with_engine(None, None)
+    }
+
+    /// Writes `eula.txt`, `server.toml`, and `server.properties`, optionally recording the
+    /// resolved engine binary and prepared resources directory under `[engine]`.
+    pub fn write_config_files_with_engine(
+        &self,
+        engine_binary: Option<&Path>,
+        resources_dir: Option<&Path>,
+    ) -> Result<()> {
         std::fs::create_dir_all(&self.server_dir)?;
         std::fs::write(
             self.server_dir.join("eula.txt"),
             "# Agreed via Sunrise Launcher MD3E\neula=true\n",
         )?;
-        let escaped_motd = self.settings.motd.replace('"', "\\\"");
-        let toml = format!(
-            "[server]\nport = {}\nmotd = \"{}\"\nmax_players = {}\nonline_mode = {}\npvp = {}\n\n[world]\ngame_mode = \"{}\"\ndifficulty = \"{}\"\nview_distance = {}\nsimulation_distance = {}\n",
-            self.settings.port,
-            escaped_motd,
-            self.settings.max_players,
-            self.settings.online_mode,
-            self.settings.pvp,
-            self.settings.game_mode.to_ascii_lowercase(),
-            self.settings.difficulty.to_ascii_lowercase(),
-            self.settings.view_distance,
-            self.settings.simulation_distance,
+
+        let whitelist_enabled = self.settings.friends_only && !self.whitelist.is_empty();
+
+        let mut server_tbl = toml::Table::new();
+        server_tbl.insert("port".into(), toml::Value::Integer(i64::from(self.settings.port)));
+        server_tbl.insert("motd".into(), toml::Value::String(self.settings.motd.clone()));
+        server_tbl.insert(
+            "max_players".into(),
+            toml::Value::Integer(i64::from(self.settings.max_players)),
         );
-        std::fs::write(self.server_dir.join("server.toml"), toml)?;
+        server_tbl.insert("online_mode".into(), toml::Value::Boolean(self.settings.online_mode));
+        server_tbl.insert("whitelist".into(), toml::Value::Boolean(whitelist_enabled));
+        server_tbl.insert(
+            "view_distance".into(),
+            toml::Value::Integer(i64::from(self.settings.view_distance)),
+        );
+        server_tbl.insert(
+            "simulation_distance".into(),
+            toml::Value::Integer(i64::from(self.settings.simulation_distance)),
+        );
+
+        let mut world_tbl = toml::Table::new();
+        world_tbl.insert(
+            "game_mode".into(),
+            toml::Value::String(self.settings.game_mode.to_ascii_lowercase()),
+        );
+        world_tbl.insert(
+            "difficulty".into(),
+            toml::Value::String(self.settings.difficulty.to_ascii_lowercase()),
+        );
+
+        let mut props_tbl = toml::Table::new();
+        props_tbl.insert("pvp".into(), toml::Value::Boolean(self.settings.pvp));
+
+        let mut doc = toml::Table::new();
+        doc.insert("server".into(), toml::Value::Table(server_tbl));
+        doc.insert("world".into(), toml::Value::Table(world_tbl));
+        doc.insert("properties".into(), toml::Value::Table(props_tbl));
+
+        if engine_binary.is_some() || resources_dir.is_some() {
+            let mut engine_tbl = toml::Table::new();
+            if let Some(p) = engine_binary {
+                engine_tbl.insert("path".into(), toml::Value::String(p.to_string_lossy().to_string()));
+            }
+            if let Some(r) = resources_dir {
+                engine_tbl.insert(
+                    "resources".into(),
+                    toml::Value::String(r.to_string_lossy().to_string()),
+                );
+            }
+            doc.insert("engine".into(), toml::Value::Table(engine_tbl));
+        }
+
+        let toml_text = toml::to_string_pretty(&doc)?;
+        std::fs::write(self.server_dir.join("server.toml"), toml_text)?;
+
+        let managed_props: [(&str, String); 10] = [
+            ("server-port", self.settings.port.to_string()),
+            ("motd", escape_java_properties_value(&self.settings.motd)),
+            ("gamemode", self.settings.game_mode.to_ascii_lowercase()),
+            ("difficulty", self.settings.difficulty.to_ascii_lowercase()),
+            ("pvp", self.settings.pvp.to_string()),
+            ("max-players", self.settings.max_players.to_string()),
+            ("view-distance", self.settings.view_distance.to_string()),
+            (
+                "simulation-distance",
+                self.settings.simulation_distance.to_string(),
+            ),
+            ("online-mode", self.settings.online_mode.to_string()),
+            ("white-list", whitelist_enabled.to_string()),
+        ];
+        let props_path = self.server_dir.join("server.properties");
+        let existing = std::fs::read_to_string(&props_path).ok();
+        let props_text = merge_java_properties(existing.as_deref(), &managed_props);
+        std::fs::write(props_path, props_text)?;
         Ok(())
     }
 
@@ -158,7 +229,7 @@ impl ManagedServer {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
 
-        for name in ["server.toml", "eula.txt"] {
+        for name in ["server.toml", "server.properties", "eula.txt"] {
             let p = self.server_dir.join(name);
             if p.is_file() {
                 zip.start_file(name, opts)?;
@@ -212,6 +283,125 @@ fn zip_server_dir<W: std::io::Write + std::io::Seek>(
     Ok(())
 }
 
+fn parse_java_properties_key(line: &str) -> Option<String> {
+    let trimmed = line.trim_start_matches([' ', '\t', '\u{000C}']);
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        return None;
+    }
+    let mut key = String::new();
+    let mut chars = trimmed.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                key.push(next);
+            }
+            continue;
+        }
+        if matches!(ch, '=' | ':' | ' ' | '\t' | '\u{000C}') {
+            break;
+        }
+        key.push(ch);
+    }
+    if key.is_empty() { None } else { Some(key) }
+}
+
+fn ends_with_unescaped_backslash(line: &str) -> bool {
+    let trailing = line.bytes().rev().take_while(|&b| b == b'\\').count();
+    trailing % 2 == 1
+}
+
+fn merge_java_properties(existing: Option<&str>, managed: &[(&str, String)]) -> String {
+    let Some(raw) = existing else {
+        let mut out = String::from("# Generated by Sunrise Launcher MD3E\n");
+        for (k, v) in managed {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+            out.push('\n');
+        }
+        return out;
+    };
+
+    let mut written = vec![false; managed.len()];
+    let mut out = String::with_capacity(raw.len() + 256);
+    let mut skipping_continuation = false;
+    for line in raw.lines() {
+        if skipping_continuation {
+            skipping_continuation = ends_with_unescaped_backslash(line);
+            continue;
+        }
+        if let Some(key) = parse_java_properties_key(line)
+            && let Some(idx) = managed.iter().position(|(k, _)| *k == key)
+        {
+            if !written[idx] {
+                out.push_str(managed[idx].0);
+                out.push('=');
+                out.push_str(&managed[idx].1);
+                out.push('\n');
+                written[idx] = true;
+            }
+            skipping_continuation = ends_with_unescaped_backslash(line);
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    for (idx, (k, v)) in managed.iter().enumerate() {
+        if !written[idx] {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn escape_java_properties_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut leading = true;
+    for ch in raw.chars() {
+        match ch {
+            '\\' => {
+                leading = false;
+                out.push_str("\\\\");
+            }
+            '\n' => {
+                leading = false;
+                out.push_str("\\n");
+            }
+            '\r' => {
+                leading = false;
+                out.push_str("\\r");
+            }
+            '\t' => {
+                leading = false;
+                out.push_str("\\t");
+            }
+            '\u{000C}' => {
+                leading = false;
+                out.push_str("\\f");
+            }
+            ' ' if leading => {
+                out.push_str("\\ ");
+            }
+            '=' => {
+                leading = false;
+                out.push_str("\\=");
+            }
+            ':' => {
+                leading = false;
+                out.push_str("\\:");
+            }
+            other => {
+                leading = false;
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ServerStore {
     pub servers: Vec<ManagedServer>,
@@ -233,4 +423,116 @@ impl ServerStore {
         std::fs::write(path, serde_json::to_string_pretty(self)?)?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_config_files_emits_exact_upstream_toml_schema_and_properties() {
+        let dir = std::env::temp_dir().join(format!("sunrise-srv-cfg-{}", Uuid::new_v4()));
+        let mut srv = ManagedServer::new("Test Server", EngineId::new("horizon"), &dir);
+        srv.settings.motd = "Line \"1\"\\path\nLine=2:ok".into();
+        srv.settings.pvp = false;
+        srv.settings.view_distance = 16;
+        srv.settings.simulation_distance = 8;
+        srv.settings.game_mode = "Creative".into();
+        srv.settings.difficulty = "Hard".into();
+        srv.settings.friends_only = true;
+        srv.whitelist = vec![];
+
+        let bin = Path::new("/opt/horizon/horizon-client");
+        let res = Path::new("/opt/horizon/resources");
+        srv.write_config_files_with_engine(Some(bin), Some(res)).unwrap();
+
+        let toml_raw = std::fs::read_to_string(srv.server_dir.join("server.toml")).unwrap();
+        let doc: toml::Table = toml_raw.parse().unwrap();
+
+        let server_tbl = doc["server"].as_table().unwrap();
+        let mut server_keys: Vec<&str> = server_tbl.keys().map(String::as_str).collect();
+        server_keys.sort();
+        assert_eq!(
+            server_keys,
+            vec![
+                "max_players",
+                "motd",
+                "online_mode",
+                "port",
+                "simulation_distance",
+                "view_distance",
+                "whitelist",
+            ]
+        );
+        assert_eq!(server_tbl["motd"].as_str(), Some(srv.settings.motd.as_str()));
+        assert_eq!(server_tbl["view_distance"].as_integer(), Some(16));
+        assert_eq!(server_tbl["simulation_distance"].as_integer(), Some(8));
+        assert_eq!(server_tbl["whitelist"].as_bool(), Some(false));
+        assert!(!server_tbl.contains_key("pvp"));
+
+        let world_tbl = doc["world"].as_table().unwrap();
+        let mut world_keys: Vec<&str> = world_tbl.keys().map(String::as_str).collect();
+        world_keys.sort();
+        assert_eq!(world_keys, vec!["difficulty", "game_mode"]);
+        assert_eq!(world_tbl["game_mode"].as_str(), Some("creative"));
+        assert_eq!(world_tbl["difficulty"].as_str(), Some("hard"));
+
+        let props_tbl = doc["properties"].as_table().unwrap();
+        assert_eq!(props_tbl["pvp"].as_bool(), Some(false));
+
+        let engine_tbl = doc["engine"].as_table().unwrap();
+        assert_eq!(engine_tbl["path"].as_str(), Some("/opt/horizon/horizon-client"));
+        assert_eq!(engine_tbl["resources"].as_str(), Some("/opt/horizon/resources"));
+
+        let props_raw = std::fs::read_to_string(srv.server_dir.join("server.properties")).unwrap();
+        assert!(props_raw.contains("server-port=25565\n"));
+        assert!(props_raw.contains("pvp=false\n"));
+        assert!(props_raw.contains("white-list=false\n"));
+        assert!(props_raw.contains("Line \"1\"\\\\path\\nLine\\=2\\:ok"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn write_config_files_preserves_unmanaged_properties_and_escapes_leading_ws() {
+        let dir = std::env::temp_dir().join(format!("sunrise-srv-preserve-{}", Uuid::new_v4()));
+        let mut srv = ManagedServer::new("Preserve Test", EngineId::new("horizon"), &dir);
+        std::fs::create_dir_all(&srv.server_dir).unwrap();
+        std::fs::write(
+            srv.server_dir.join("server.properties"),
+            "# User comment\nlevel-name=custom-world\nlevel-seed=12345\nmotd=Old\n",
+        )
+        .unwrap();
+        srv.settings.motd = "  \u{000C}Hello".into();
+        srv.write_config_files_with_engine(None, None).unwrap();
+
+        let props = std::fs::read_to_string(srv.server_dir.join("server.properties")).unwrap();
+        assert!(props.contains("# User comment\n"));
+        assert!(props.contains("level-name=custom-world\n"));
+        assert!(props.contains("level-seed=12345\n"));
+        assert!(props.contains("motd=\\ \\ \\fHello\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_java_properties_replaces_multiline_managed_values() {
+        let dir = std::env::temp_dir().join(format!("sunrise-srv-multiline-{}", Uuid::new_v4()));
+        let mut srv = ManagedServer::new("Multiline Test", EngineId::new("horizon"), &dir);
+        std::fs::create_dir_all(&srv.server_dir).unwrap();
+        std::fs::write(
+            srv.server_dir.join("server.properties"),
+            "level-name=world\nmotd=Line 1 \\\n  Line 2 \\\n  Line 3\nlevel-seed=42\n",
+        )
+        .unwrap();
+        srv.settings.motd = "\t  Next".into();
+        srv.write_config_files_with_engine(None, None).unwrap();
+
+        let props = std::fs::read_to_string(srv.server_dir.join("server.properties")).unwrap();
+        assert!(props.contains("level-name=world\n"));
+        assert!(props.contains("level-seed=42\n"));
+        assert!(props.contains("motd=\\t  Next\n"));
+        assert!(!props.contains("Line 2"));
+        assert!(!props.contains("Line 3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

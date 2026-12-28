@@ -204,19 +204,39 @@ pub fn toggle_installed_mod(path: &Path) -> Result<PathBuf> {
 }
 
 /// Toggles an installed mod file (`.disabled` suffix) and synchronizes its `mod.<id>` line in
-/// `sunrise-mods.txt` / `horizon-mods.txt`.
+/// `sunrise-mods.txt` / `horizon-mods.txt`. Handles mods disabled only in the list file without
+/// erroneously renaming them to `.disabled`.
 pub fn toggle_installed_mod_for_instance(
     path: &Path,
     game_dir: &Path,
     engine: &EngineId,
 ) -> Result<PathBuf> {
-    let next_path = toggle_installed_mod(path)?;
-    let now_enabled = next_path
+    let fname = path
         .file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(|n| !n.ends_with(".disabled"));
-    if let Some(meta) = crate::native_mods::package::inspect_mod_metadata(&next_path) {
-        set_mod_enabled_in_list(game_dir, engine, &meta.id, now_enabled)?;
+        .ok_or_else(|| anyhow::anyhow!("Invalid mod path: {}", path.display()))?;
+    let meta = crate::native_mods::package::inspect_mod_metadata(path);
+    let file_enabled = !fname.ends_with(".disabled");
+    let list_disabled = meta
+        .as_ref()
+        .is_some_and(|m| is_mod_explicitly_disabled_in_list(game_dir, engine, &m.id));
+    let currently_enabled = file_enabled && !list_disabled;
+    let desired_enabled = !currently_enabled;
+
+    let next_name = if desired_enabled {
+        fname.strip_suffix(".disabled").unwrap_or(fname).to_string()
+    } else if fname.ends_with(".disabled") {
+        fname.to_string()
+    } else {
+        format!("{fname}.disabled")
+    };
+    let next_path = path.with_file_name(next_name);
+    if next_path != path {
+        std::fs::rename(path, &next_path)?;
+    }
+
+    if let Some(m) = meta {
+        set_mod_enabled_in_list(game_dir, engine, &m.id, desired_enabled)?;
     }
     Ok(next_path)
 }
@@ -274,6 +294,7 @@ fn scan_installed_with_hashes(
                 .trim_end_matches(".disabled")
                 .trim_end_matches(".smod")
                 .trim_end_matches(".hmod")
+                .trim_end_matches(".hshader")
                 .trim_end_matches(".zip")
                 .to_string();
 
@@ -433,6 +454,56 @@ mod tests {
         let txt = std::fs::read_to_string(&list_path).unwrap();
         assert!(txt.contains("mod.demo:false"));
         assert!(txt.contains("key.demo.open:key.keyboard.m"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toggle_reenables_mod_disabled_only_in_list_without_renaming() {
+        let root = std::env::temp_dir().join(format!("horizon-mod-list-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let horizon = EngineId::new("horizon");
+        let list_path = root.join("horizon-mods.txt");
+        std::fs::write(&list_path, "mod.foo:false\n").unwrap();
+
+        let hmod = root.join("horizon-native-mods/foo.hmod");
+        let commit = "b".repeat(40);
+        let parent = hmod.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        let f = std::fs::File::create(&hmod).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        use std::io::Write;
+        zw.start_file("horizon-mod.toml", opts).unwrap();
+        zw.write_all(
+            format!("id = 'foo'\nname = 'Foo'\nversion = '1.0.0'\n[native]\nhorizon = '{commit}'\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+
+        let next = toggle_installed_mod_for_instance(&hmod, &root, &horizon).unwrap();
+        assert_eq!(next, hmod);
+        assert!(hmod.is_file());
+        assert!(!hmod.with_file_name("foo.hmod.disabled").exists());
+        let txt = std::fs::read_to_string(&list_path).unwrap();
+        assert!(txt.contains("mod.foo:true"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_installed_metadata_strips_hshader_suffix() {
+        let root = std::env::temp_dir().join(format!("horizon-shader-scan-{}", uuid::Uuid::new_v4()));
+        let horizon = EngineId::new("horizon");
+        let shader_dir = root.join(ModKind::ShaderPack.folder_name(&horizon));
+        std::fs::create_dir_all(&shader_dir).unwrap();
+        std::fs::write(shader_dir.join("sunrise-glow.hshader"), b"shader").unwrap();
+
+        let items = scan_installed_metadata(&root, &horizon, ModKind::ShaderPack);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "sunrise-glow");
+        assert_eq!(items[0].name, "sunrise-glow");
 
         let _ = std::fs::remove_dir_all(&root);
     }

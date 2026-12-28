@@ -54,7 +54,12 @@ pub fn clean_user_path(raw: &str) -> PathBuf {
             .strip_prefix("~/")
             .or_else(|| trimmed.strip_prefix("~\\"))
         {
-            return home.join(rest);
+            let normalized = rest.trim_start_matches(['/', '\\']);
+            return if normalized.is_empty() {
+                home
+            } else {
+                home.join(normalized)
+            };
         }
     }
     PathBuf::from(trimmed)
@@ -1657,12 +1662,15 @@ fn resolve_explicit_prepare_paths(mc_source: &Path) -> Option<(PathBuf, PathBuf,
                 }
             }
         }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some((_, json, jar)) = candidates
-            .iter()
-            .find(|(v, _, _)| v == "26.3")
-            .or_else(|| candidates.last())
-        {
+        candidates.sort_by(|a, b| {
+            let key = |v: &str| {
+                v.split('.')
+                    .map(|s| s.parse::<u32>().unwrap_or(0))
+                    .collect::<Vec<_>>()
+            };
+            key(&a.0).cmp(&key(&b.0)).then_with(|| a.0.cmp(&b.0))
+        });
+        if let Some((_, json, jar)) = candidates.last() {
             return Some((json.clone(), jar.clone(), libs_dir, assets_dir));
         }
     }
@@ -1685,6 +1693,10 @@ mod tests {
             clean_user_path("'/tmp/test'"),
             PathBuf::from("/tmp/test")
         );
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(clean_user_path("~//skins/a.png"), home.join("skins/a.png"));
+            assert_eq!(clean_user_path("~///"), home);
+        }
     }
 
     #[test]

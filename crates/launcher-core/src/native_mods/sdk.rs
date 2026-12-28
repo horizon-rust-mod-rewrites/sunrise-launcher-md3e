@@ -16,10 +16,13 @@ use std::path::{Component, Path, PathBuf};
 use xz4rust::{XzDecoder, XzReader};
 
 pub const SDK_INDEX_NAME: &str = "sdk.json";
+const SDK_BASE_CACHE_NAME: &str = "sdk-base.json";
 pub const SURFACE_NAME: &str = "surface.json";
 pub const BUILD_DATA_ARCHIVE: &str = "build-data.tar.xz";
 pub const SUNRISE_SDK_RELEASES: &str = "https://github.com/sunrise-org/sunrise/releases/download";
 pub const HORIZON_SDK_RELEASES: &str = "https://dl.playhorizon.dev";
+pub const HORIZON_GITHUB_SDK_RELEASES: &str =
+    "https://github.com/horizon-rust/horizon/releases/download";
 
 const MAX_SMALL_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SURFACE_BYTES: u64 = 64 * 1024 * 1024;
@@ -29,23 +32,20 @@ pub fn is_valid_commit(s: &str) -> bool {
     is_valid_commit_sha(s)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SdkBase {
     Https(String),
     Dir(PathBuf),
 }
 
 impl SdkBase {
-    pub fn for_engine(engine: &EngineId) -> Result<Self> {
-        if let Ok(override_val) = std::env::var("SUNRISE_SDK_BASE") {
-            let trimmed = override_val.trim();
-            if !trimmed.is_empty() {
-                if trimmed.starts_with("https://") {
-                    verify_safe_url(trimmed)?;
-                    return Ok(Self::Https(trimmed.trim_end_matches('/').to_string()));
-                }
-                return Ok(Self::Dir(PathBuf::from(trimmed)));
+    fn from_override(override_val: Option<&str>, engine: &EngineId) -> Result<Self> {
+        if let Some(trimmed) = override_val.map(str::trim).filter(|s| !s.is_empty()) {
+            if trimmed.starts_with("https://") {
+                verify_safe_url(trimmed)?;
+                return Ok(Self::Https(trimmed.trim_end_matches('/').to_string()));
             }
+            return Ok(Self::Dir(PathBuf::from(trimmed)));
         }
         let default_url = if engine.as_str() == "horizon" {
             HORIZON_SDK_RELEASES
@@ -53,6 +53,34 @@ impl SdkBase {
             SUNRISE_SDK_RELEASES
         };
         Ok(Self::Https(default_url.to_string()))
+    }
+
+    fn override_var_for_engine(engine: &EngineId) -> &'static str {
+        if engine.as_str() == "horizon" {
+            "HORIZON_SDK_BASE"
+        } else {
+            "SUNRISE_SDK_BASE"
+        }
+    }
+
+    pub fn for_engine(engine: &EngineId) -> Result<Self> {
+        let env_val = std::env::var(Self::override_var_for_engine(engine)).ok();
+        Self::from_override(env_val.as_deref(), engine)
+    }
+
+    pub fn fallback_bases_for_engine(engine: &EngineId) -> Result<Vec<Self>> {
+        let env_val = std::env::var(Self::override_var_for_engine(engine)).ok();
+        if env_val.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return Ok(vec![Self::from_override(env_val.as_deref(), engine)?]);
+        }
+        if engine.as_str() == "horizon" {
+            Ok(vec![
+                Self::Https(HORIZON_SDK_RELEASES.to_string()),
+                Self::Https(HORIZON_GITHUB_SDK_RELEASES.to_string()),
+            ])
+        } else {
+            Ok(vec![Self::Https(SUNRISE_SDK_RELEASES.to_string())])
+        }
     }
 
     pub fn read_small(&self, tag: &str, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
@@ -393,6 +421,36 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn candidate_release_tags(version: &str) -> Vec<String> {
+    let mut candidate_tags = Vec::new();
+    if version == "nightly-latest" || version == "nightly" {
+        candidate_tags.push("nightly".to_string());
+    } else if let Some(date) = extract_nightly_date(version) {
+        candidate_tags.push(version.to_string());
+        let date_tag = format!("nightly-{date}");
+        if date_tag != version {
+            candidate_tags.push(date_tag);
+        }
+        candidate_tags.push("nightly".to_string());
+    } else {
+        candidate_tags.push(version.to_string());
+    }
+    candidate_tags
+}
+
+fn extract_tag_from_download_url(dl_url: &str) -> Option<&str> {
+    if let Some(after) = dl_url.split("/releases/download/").nth(1) {
+        return after.split('/').next().filter(|t| !t.is_empty());
+    }
+    if let Some(after) = dl_url.strip_prefix("https://dl.playhorizon.dev/") {
+        let first = after.split('/').next()?;
+        if !first.is_empty() && first != "dist" && first != "mods" {
+            return Some(first);
+        }
+    }
+    None
+}
+
 /// Resolves the 40-character engine commit SHA for `build`, checking `build.commit`, cached
 /// version records, local metadata next to `binary_path`, and finally the remote SDK/release
 /// metadata endpoints.
@@ -432,51 +490,38 @@ pub fn resolve_build_commit(
         }
     }
 
-    let base = SdkBase::for_engine(engine)?;
-    let mut candidate_tags = Vec::new();
-    if build.version == "nightly-latest" {
-        candidate_tags.push("nightly".to_string());
-    } else if let Some(date) = extract_nightly_date(&build.version) {
-        candidate_tags.push("nightly".to_string());
-        candidate_tags.push(format!("nightly-{date}"));
-        candidate_tags.push(build.version.clone());
-    } else {
-        candidate_tags.push(build.version.clone());
+    let bases = SdkBase::fallback_bases_for_engine(engine)?;
+    let mut candidate_tags = candidate_release_tags(&build.version);
+    if let Some(dl_url) = &build.download_url
+        && let Some(url_tag) = extract_tag_from_download_url(dl_url)
+        && !candidate_tags.iter().any(|t| t == url_tag)
+    {
+        candidate_tags.push(url_tag.to_string());
     }
 
     let expected_prefix = short_commit_prefix_from_version(&build.version);
 
-    for tag in &candidate_tags {
-        if let Ok(Some(bytes)) = base.read_small(tag, SDK_INDEX_NAME, MAX_SMALL_METADATA_BYTES as u64)
-            && let Ok(idx) = parse_and_validate_sdk_index(&bytes, None)
-            && expected_prefix.is_none_or(|p| idx.build.commit.starts_with(p))
-        {
-            let _ = write_atomic(&cache_path, idx.build.commit.as_bytes());
-            return Ok(idx.build.commit);
+    for base in &bases {
+        for tag in &candidate_tags {
+            if let Ok(Some(bytes)) = base.read_small(tag, SDK_INDEX_NAME, MAX_SMALL_METADATA_BYTES as u64)
+                && let Ok(idx) = parse_and_validate_sdk_index(&bytes, None)
+                && expected_prefix.is_none_or(|p| idx.build.commit.starts_with(p))
+            {
+                let _ = write_atomic(&cache_path, idx.build.commit.as_bytes());
+                return Ok(idx.build.commit);
+            }
+            if engine.as_str() == "sunrise"
+                && let Ok(Some(bytes)) =
+                    base.read_small(tag, "sunrise-release.json", MAX_SMALL_METADATA_BYTES as u64)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(commit) = val.get("commit").and_then(|v| v.as_str())
+                && is_valid_commit(commit)
+                && expected_prefix.is_none_or(|p| commit.starts_with(p))
+            {
+                let _ = write_atomic(&cache_path, commit.as_bytes());
+                return Ok(commit.to_string());
+            }
         }
-        if engine.as_str() == "sunrise"
-            && let Ok(Some(bytes)) =
-                base.read_small(tag, "sunrise-release.json", MAX_SMALL_METADATA_BYTES as u64)
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(commit) = val.get("commit").and_then(|v| v.as_str())
-            && is_valid_commit(commit)
-            && expected_prefix.is_none_or(|p| commit.starts_with(p))
-        {
-            let _ = write_atomic(&cache_path, commit.as_bytes());
-            return Ok(commit.to_string());
-        }
-    }
-
-    // Fallback: inspect GitHub release download URL tag if different from build.version
-    if let Some(dl_url) = &build.download_url
-        && let Some(after) = dl_url.split("/releases/download/").nth(1)
-        && let Some(url_tag) = after.split('/').next()
-        && !candidate_tags.iter().any(|t| t == url_tag)
-        && let Ok(Some(bytes)) = base.read_small(url_tag, SDK_INDEX_NAME, MAX_SMALL_METADATA_BYTES as u64)
-        && let Ok(idx) = parse_and_validate_sdk_index(&bytes, None)
-    {
-        let _ = write_atomic(&cache_path, idx.build.commit.as_bytes());
-        return Ok(idx.build.commit);
     }
 
     bail!(
@@ -491,50 +536,89 @@ pub fn fetch_sdk_index(data_root: &Path, engine: &EngineId, commit: &str) -> Res
     if !is_valid_commit(commit) {
         bail!("Invalid engine commit SHA '{commit}'");
     }
-    let base = SdkBase::for_engine(engine)?;
+    let bases = SdkBase::fallback_bases_for_engine(engine)?;
+    let default_base = bases
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("No SDK base URL configured for {engine}"))?;
     let dir = data_root
         .join("native")
         .join("sdk")
         .join(sanitize_path_segment(engine.as_str()))
         .join(commit);
     let kept_path = dir.join(SDK_INDEX_NAME);
+    let base_cache_path = dir.join(SDK_BASE_CACHE_NAME);
+    let has_env_override = std::env::var(SdkBase::override_var_for_engine(engine))
+        .ok()
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
 
     if let Ok(bytes) = std::fs::read(&kept_path)
         && let Ok(index) = parse_and_validate_sdk_index(&bytes, Some(commit))
     {
+        let cached_base = if has_env_override {
+            None
+        } else {
+            std::fs::read(&base_cache_path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<SdkBase>(&raw).ok())
+                .filter(|b| match b {
+                    SdkBase::Https(url) => verify_safe_url(url).is_ok(),
+                    SdkBase::Dir(_) => false,
+                })
+        };
         return Ok(CachedSdk {
             index,
             sha256: sha256_bytes(&bytes),
+            dir,
+            base: cached_base.unwrap_or(default_base),
+            engine: engine.clone(),
+        });
+    }
+
+    let tag = format!("sdk-{commit}");
+    let mut last_err: Option<anyhow::Error> = None;
+    for base in bases {
+        let bytes = match base.read_small(&tag, SDK_INDEX_NAME, MAX_SMALL_METADATA_BYTES as u64) {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let digest = sha256_bytes(&bytes);
+        if let Ok(Some(sums)) = base.read_small(&tag, "SHA256SUMS", MAX_SMALL_METADATA_BYTES as u64) {
+            verify_against_sha256sums(&sums, SDK_INDEX_NAME, &digest)?;
+        }
+        let index = parse_and_validate_sdk_index(&bytes, Some(commit))?;
+        write_atomic(&kept_path, &bytes)?;
+        if !has_env_override
+            && matches!(&base, SdkBase::Https(_))
+            && let Ok(base_bytes) = serde_json::to_vec(&base)
+        {
+            let _ = write_atomic(&base_cache_path, &base_bytes);
+        }
+
+        return Ok(CachedSdk {
+            index,
+            sha256: digest,
             dir,
             base,
             engine: engine.clone(),
         });
     }
 
-    let tag = format!("sdk-{commit}");
-    let bytes = base
-        .read_small(&tag, SDK_INDEX_NAME, MAX_SMALL_METADATA_BYTES as u64)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No mod SDK release ({tag}/{SDK_INDEX_NAME}) published for {} commit {commit}",
-                engine
-            )
-        })?;
-    let digest = sha256_bytes(&bytes);
-    if let Ok(Some(sums)) = base.read_small(&tag, "SHA256SUMS", MAX_SMALL_METADATA_BYTES as u64) {
-        verify_against_sha256sums(&sums, SDK_INDEX_NAME, &digest)?;
+    if let Some(err) = last_err {
+        return Err(err.context(format!(
+            "No mod SDK release ({tag}/{SDK_INDEX_NAME}) could be fetched for {} commit {commit}",
+            engine
+        )));
     }
-
-    let index = parse_and_validate_sdk_index(&bytes, Some(commit))?;
-    write_atomic(&kept_path, &bytes)?;
-
-    Ok(CachedSdk {
-        index,
-        sha256: digest,
-        dir,
-        base,
-        engine: engine.clone(),
-    })
+    bail!(
+        "No mod SDK release ({tag}/{SDK_INDEX_NAME}) published for {} commit {commit}",
+        engine
+    )
 }
 
 fn dir_listing(dir: &Path) -> Option<BTreeMap<String, u64>> {
@@ -831,7 +915,7 @@ fn find_program_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-pub fn ensure_tool_binary(
+pub fn try_find_tool_binary(
     data_root: &Path,
     engine: &EngineId,
     sdk: &CachedSdk,
@@ -839,7 +923,7 @@ pub fn ensure_tool_binary(
     base_binary: Option<&Path>,
     cancel: &NativeBuildCancellation,
     on_progress: &dyn Fn(u64, u64),
-) -> Result<PathBuf> {
+) -> Result<Option<PathBuf>> {
     let is_horizon = engine.as_str() == "horizon";
     let env_key = if is_horizon {
         "HORIZON_NATIVE_TOOL"
@@ -849,7 +933,7 @@ pub fn ensure_tool_binary(
     if let Ok(override_path) = std::env::var(env_key) {
         let p = PathBuf::from(override_path.trim());
         if p.is_file() {
-            return Ok(p);
+            return Ok(Some(p));
         }
         if !override_path.trim().is_empty() {
             bail!("{env_key} points to missing binary: {}", p.display());
@@ -875,7 +959,7 @@ pub fn ensure_tool_binary(
             let candidate = tool_dir.join(name);
             if candidate.is_file() {
                 crate::net::ensure_executable_permissions(&candidate);
-                return Ok(candidate);
+                return Ok(Some(candidate));
             }
         }
         bail!(
@@ -885,27 +969,50 @@ pub fn ensure_tool_binary(
         );
     }
 
+    // Upstream Horizon's `cargo-horizon-mod` does not implement Contract-2 `native-check`/`native-build`,
+    // so only use it for Horizon when explicitly supplied via HORIZON_NATIVE_TOOL or tool-<target>.tar.xz.
+    if is_horizon {
+        return Ok(None);
+    }
+
     if let Some(base_bin) = base_binary
         && let Some(parent) = base_bin.parent()
     {
         for name in bin_names {
             let sibling = parent.join(name);
             if sibling.is_file() {
-                return Ok(sibling);
+                return Ok(Some(sibling));
             }
         }
     }
     for name in bin_names {
         if let Some(found) = find_program_on_path(name) {
-            return Ok(found);
+            return Ok(Some(found));
         }
     }
 
-    if is_horizon {
+    Ok(None)
+}
+
+pub fn ensure_tool_binary(
+    data_root: &Path,
+    engine: &EngineId,
+    sdk: &CachedSdk,
+    host_triple: &str,
+    base_binary: Option<&Path>,
+    cancel: &NativeBuildCancellation,
+    on_progress: &dyn Fn(u64, u64),
+) -> Result<PathBuf> {
+    if let Some(found) =
+        try_find_tool_binary(data_root, engine, sdk, host_triple, base_binary, cancel, on_progress)?
+    {
+        return Ok(found);
+    }
+    let tool_asset_name = format!("tool-{host_triple}.tar.xz");
+    if engine.as_str() == "horizon" {
         bail!(
-            "Horizon SDK release sdk-{} does not publish a prebuilt '{tool_asset_name}' archive yet, and '{}' was not found beside the Horizon binary or on PATH. Install cargo-horizon-mod or set HORIZON_NATIVE_TOOL to its path.",
+            "Horizon SDK release sdk-{} does not publish a prebuilt '{tool_asset_name}' archive yet, and HORIZON_NATIVE_TOOL is not set. Set HORIZON_NATIVE_TOOL to a Contract-2 build tool for mixins/internals/registry mods.",
             sdk.index.build.commit,
-            bin_names[0]
         )
     } else {
         bail!(
@@ -1221,4 +1328,72 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn sdk_base_overrides_and_candidate_release_tags_are_isolated() {
+        let horizon = EngineId::new("horizon");
+        let sunrise = EngineId::new("sunrise");
+        assert_eq!(SdkBase::override_var_for_engine(&horizon), "HORIZON_SDK_BASE");
+        assert_eq!(SdkBase::override_var_for_engine(&sunrise), "SUNRISE_SDK_BASE");
+
+        assert_eq!(
+            SdkBase::from_override(None, &horizon).unwrap(),
+            SdkBase::Https(HORIZON_SDK_RELEASES.trim_end_matches('/').to_string())
+        );
+        assert_eq!(
+            SdkBase::from_override(Some("https://dl.playhorizon.dev/"), &horizon).unwrap(),
+            SdkBase::Https("https://dl.playhorizon.dev".into())
+        );
+        assert_eq!(
+            SdkBase::from_override(Some("/tmp/local-sdk"), &sunrise).unwrap(),
+            SdkBase::Dir(PathBuf::from("/tmp/local-sdk"))
+        );
+
+        let tags = candidate_release_tags("nightly-2026-12-20-c666da0");
+        assert_eq!(
+            tags,
+            vec![
+                "nightly-2026-12-20-c666da0",
+                "nightly-2026-12-20",
+                "nightly"
+            ]
+        );
+        assert_eq!(candidate_release_tags("nightly"), vec!["nightly"]);
+    }
+    #[test]
+    fn fetch_sdk_index_cache_hit_restores_recorded_base() {
+        let root = std::env::temp_dir().join(format!("sunrise-sdk-base-{}", uuid::Uuid::new_v4()));
+        let commit = "a".repeat(40);
+        let engine = EngineId::new("horizon");
+        let cache_dir = root.join("native").join("sdk").join("horizon").join(&commit);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let sdk_json = format!(
+            r#"{{"schema":1,"package_format":6,"build":{{"commit":"{commit}","game":"26.4.1","date":"2026-12-27"}},"toolchain":{{"rust":"1.94.0"}},"mixins":{{"rev":"{commit}","patch":""}},"assets":{{}}}}"#
+        );
+        std::fs::write(cache_dir.join(SDK_INDEX_NAME), sdk_json.as_bytes()).unwrap();
+        let mirror = SdkBase::Https(HORIZON_GITHUB_SDK_RELEASES.to_string());
+        std::fs::write(
+            cache_dir.join(SDK_BASE_CACHE_NAME),
+            serde_json::to_vec(&mirror).unwrap(),
+        )
+        .unwrap();
+
+        let cached = fetch_sdk_index(&root, &engine, &commit).unwrap();
+        assert_eq!(cached.base, mirror);
+
+        let local_dir = SdkBase::Dir(root.join("untrusted-local-sdk"));
+        std::fs::write(
+            cache_dir.join(SDK_BASE_CACHE_NAME),
+            serde_json::to_vec(&local_dir).unwrap(),
+        )
+        .unwrap();
+        let cached_after_dir = fetch_sdk_index(&root, &engine, &commit).unwrap();
+        assert_eq!(
+            cached_after_dir.base,
+            SdkBase::Https(HORIZON_SDK_RELEASES.trim_end_matches('/').to_string())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

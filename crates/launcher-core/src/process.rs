@@ -88,7 +88,7 @@ impl RunningProcess {
                 if let Ok(mut buf) = log_buffer.lock() {
                     buf.push(LogLevel::Info, &label, format!("Running pre-launch: {pre_trimmed}"));
                 }
-                let output = run_shell_command(pre_trimmed, &cmd.working_dir)?;
+                let output = run_shell_command(pre_trimmed, &cmd.working_dir, &cmd.env)?;
                 if let Ok(mut buf) = log_buffer.lock() {
                     for line in String::from_utf8_lossy(&output.stdout).lines() {
                         buf.push(LogLevel::Info, &label, format!("[pre-launch] {line}"));
@@ -201,7 +201,11 @@ impl RunningProcess {
     }
 }
 
-fn run_shell_command(cmd_line: &str, working_dir: &std::path::Path) -> Result<Output> {
+fn run_shell_command(
+    cmd_line: &str,
+    working_dir: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<Output> {
     #[cfg(target_os = "windows")]
     let output = {
         use std::os::windows::process::CommandExt;
@@ -209,6 +213,7 @@ fn run_shell_command(cmd_line: &str, working_dir: &std::path::Path) -> Result<Ou
         Command::new("cmd")
             .args(["/C", cmd_line])
             .current_dir(working_dir)
+            .envs(env)
             .creation_flags(CREATE_NO_WINDOW)
             .output()?
     };
@@ -217,6 +222,7 @@ fn run_shell_command(cmd_line: &str, working_dir: &std::path::Path) -> Result<Ou
     let output = Command::new("/bin/sh")
         .args(["-c", cmd_line])
         .current_dir(working_dir)
+        .envs(env)
         .output()?;
 
     Ok(output)

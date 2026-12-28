@@ -85,8 +85,8 @@ enum Commands {
     },
     /// Discover or list mods and packs
     Mods {
-        #[arg(long, default_value = "sunrise")]
-        engine: String,
+        #[arg(long)]
+        engine: Option<String>,
         #[arg(long, default_value = "")]
         query: String,
         #[arg(long)]
@@ -296,27 +296,16 @@ fn main() -> Result<()> {
             let target_id = instance
                 .or_else(|| service.selected_instance().map(|i| i.id.clone()))
                 .ok_or_else(|| anyhow::anyhow!("No instance selected"))?;
-            if !env.is_empty() {
-                let mut parsed = Vec::new();
-                for item in &env {
-                    parsed.push(launcher_core::settings::parse_env_assignment(item)?);
-                }
-                if let Some(inst) = service
-                    .instances
-                    .instances
-                    .iter_mut()
-                    .find(|i| i.id == target_id)
-                {
-                    for (k, v) in parsed {
-                        inst.launch_options.env_vars.insert(k, v);
-                    }
-                }
+            let mut extra_env = Vec::new();
+            for item in &env {
+                extra_env.push(launcher_core::settings::parse_env_assignment(item)?);
             }
             if run {
-                service.launch_instance_with_options(
+                service.launch_instance_with_env(
                     &target_id,
                     world.as_deref(),
                     !no_build_native,
+                    &extra_env,
                 )?;
                 println!("Launched instance '{target_id}'. Waiting for exit...");
                 let mut printed_lines = 0usize;
@@ -358,7 +347,11 @@ fn main() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             } else {
-                let cmd = service.prepare_launch_command(&target_id, world.as_deref())?;
+                let cmd = service.prepare_launch_command_with_env(
+                    &target_id,
+                    world.as_deref(),
+                    &extra_env,
+                )?;
                 println!("Program: {}", cmd.program.display());
                 println!("Args:    {}", cmd.args.join(" "));
                 if let Some(wrapper) = cmd.wrapper_command {
@@ -612,7 +605,10 @@ fn main() -> Result<()> {
                 };
                 println!("Toggled -> {}", new_path.display());
             } else {
-                let engine_id = EngineId::new(engine);
+                let engine_id = engine
+                    .map(EngineId::new)
+                    .or_else(|| service.selected_instance().map(|i| i.engine.clone()))
+                    .unwrap_or_else(|| EngineId::new("sunrise"));
                 let mut found = Vec::new();
                 for kind in [
                     ModKind::NativeMod,
@@ -634,6 +630,23 @@ fn main() -> Result<()> {
                         .into_iter()
                         .find(|m| m.id == target_id || m.name.eq_ignore_ascii_case(&target_id))
                         .ok_or_else(|| anyhow::anyhow!("Mod/pack not found: {target_id}"))?;
+                    if let Some(inst) = service.selected_instance()
+                        && !entry.compatible_engines.is_empty()
+                        && !entry.compatible_engines.contains(&inst.engine)
+                    {
+                        let supported: Vec<&str> = entry
+                            .compatible_engines
+                            .iter()
+                            .map(EngineId::as_str)
+                            .collect();
+                        anyhow::bail!(
+                            "Mod/pack '{}' targets [{}], which is incompatible with selected instance '{}' (engine '{}')",
+                            entry.name,
+                            supported.join(", "),
+                            inst.name,
+                            inst.engine
+                        );
+                    }
                     let installed = service.install_mod_into_selected(&entry)?;
                     println!(
                         "Installed '{}' ({})",

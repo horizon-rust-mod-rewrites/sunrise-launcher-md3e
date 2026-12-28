@@ -37,6 +37,8 @@ pub struct NativeBuildRecord {
     pub route: String,
     pub target: String,
     pub mixins: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<String>,
     #[serde(default)]
     pub libraries: Vec<LibraryRecord>,
     #[serde(default)]
@@ -245,17 +247,20 @@ pub fn verify_built_outputs(
     let prebuilt_pkg = work_plain.join("prebuilt-package");
     let runtime_plain = strip_verbatim_prefix(&package.runtime);
 
-    // Both client and server SDK runtime slices ship the client binary filename under `bin/`;
-    // `publish_native_build` copies and renames it to the target executable name.
-    let slice_exe_name = engine_exe_name(engine, NativeTarget::Client);
-    let runtime_binary = binary == runtime_plain.join("bin").join(&slice_exe_name)
+    // Both client and server SDK runtime slices typically ship the client binary filename under `bin/`,
+    // though some builds may ship the server filename directly; `publish_native_build` renames as needed.
+    let client_exe_name = engine_exe_name(engine, NativeTarget::Client);
+    let server_exe_name = engine_exe_name(engine, NativeTarget::Server);
+    let runtime_binary = (binary == runtime_plain.join("bin").join(&client_exe_name)
+        || binary == runtime_plain.join("bin").join(&server_exe_name))
         && ensure_regular_under_no_symlinks(&runtime_plain, &binary).is_ok();
-    let joined_binary = binary == prebuilt_pkg.join("bin").join(&slice_exe_name)
+    let joined_binary = (binary == prebuilt_pkg.join("bin").join(&client_exe_name)
+        || binary == prebuilt_pkg.join("bin").join(&server_exe_name))
         && ensure_regular_under_no_symlinks(&work_plain, &binary).is_ok();
     match built.route {
         CheckRoute::PrebuiltApi if !runtime_binary => {
             bail!(
-                "Built binary {} must be {}/bin/{slice_exe_name} on prebuilt-api route",
+                "Built binary {} must be {}/bin/{client_exe_name} on prebuilt-api route",
                 binary.display(),
                 runtime_plain.display()
             );
@@ -422,7 +427,11 @@ pub fn verify_built_outputs(
                     && parsed.rust == rust_version
                     && parsed.panic == "unwind"
             }
-            None => row.identity == format!("{commit} {id} {expected_version} {rust_version} unwind"),
+            None => {
+                row.identity == format!("{commit} {id} {expected_version} {rust_version} unwind")
+                    || (engine.as_str() == "horizon"
+                        && row.identity == format!("{commit} {id} {expected_version} {rust_version}"))
+            }
         };
         if !identity_ok {
             bail!(
@@ -528,6 +537,8 @@ fn should_skip_base_entry(name: &str) -> bool {
             | "native-data"
             | "sunrise-native-mods"
             | "horizon-native-mods"
+            | "horizon-prebuilt.json"
+            | "sunrise-prebuilt.json"
             | ".installed"
     )
 }
@@ -716,6 +727,7 @@ mod tests {
                     mixins: None,
                     has_mixins: false,
                     has_modules: false,
+                    has_bridges: false,
                     has_loops: false,
                     has_state: false,
                 },
@@ -1028,6 +1040,7 @@ mod tests {
                     mixins: None,
                     has_mixins: false,
                     has_modules: false,
+                    has_bridges: false,
                     has_loops: false,
                     has_state: false,
                 },
@@ -1049,6 +1062,7 @@ mod tests {
             route: "prebuilt-api".into(),
             target: "client".into(),
             mixins: "e".repeat(40),
+            horizon: None,
             libraries: vec![LibraryRecord {
                 file: "libdemo.so".into(),
                 sha256: verified.libraries[0].sha256.clone(),
@@ -1091,6 +1105,99 @@ mod tests {
             NativeTarget::Client,
             &record
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verifies_four_token_identity_only_for_horizon() {
+        let tmp = std::env::temp_dir().join(format!("horizon-id-test-{}", uuid::Uuid::new_v4()));
+        let pkg_rt = tmp.join("sdk/runtime");
+        let pkg_api = tmp.join("sdk/api");
+        let pkg_eng = tmp.join("sdk/engine");
+        let work = tmp.join("work");
+        let cargo_home = tmp.join("cargo");
+        let tc_root = tmp.join("tc");
+        std::fs::create_dir_all(pkg_rt.join("bin")).unwrap();
+        std::fs::create_dir_all(pkg_rt.join("deps")).unwrap();
+        std::fs::create_dir_all(&pkg_api).unwrap();
+        std::fs::create_dir_all(&pkg_eng).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&cargo_home).unwrap();
+        std::fs::create_dir_all(&tc_root).unwrap();
+
+        let commit = "050b30414bdb49c022cc73e0bcdee6af25f6ea6a";
+        let rust_ver = "1.99.1";
+        let horizon = EngineId::new("horizon");
+        let exe_name = engine_exe_name(&horizon, NativeTarget::Client);
+        let bin = pkg_rt.join("bin").join(&exe_name);
+        std::fs::write(&bin, b"horizon-exe").unwrap();
+        let mod_lib = work.join("libdemo.so");
+        std::fs::write(&mod_lib, b"demo-dylib").unwrap();
+
+        let pkg = SdkPackagePaths {
+            runtime: pkg_rt.clone(),
+            api: pkg_api,
+            engine: pkg_eng,
+        };
+        let tc = ManagedToolchain {
+            dir: tc_root,
+            rust_version: rust_ver.into(),
+            target: "x86_64-unknown-linux-gnu",
+            c_toolchain: None,
+        };
+        let bundle = sample_bundle("demo", "1.0.0", commit, &tmp);
+        let artifact = BuiltArtifact {
+            route: CheckRoute::PrebuiltApi,
+            binary: bin,
+            libraries: vec![mod_lib.clone()],
+            packages: vec![],
+            records: vec![LibraryRecord {
+                file: "libdemo.so".into(),
+                sha256: sha256_file(&mod_lib).unwrap(),
+                kind: LibraryKind::Mod,
+                mod_id: "demo".into(),
+                identity: format!("{commit} demo 1.0.0 {rust_ver}"),
+            }],
+            mods: vec!["demo".into()],
+            internals: BTreeMap::new(),
+            mixins: String::new(),
+        };
+
+        verify_built_outputs(
+            &artifact,
+            CheckRoute::PrebuiltApi,
+            std::slice::from_ref(&bundle),
+            commit,
+            rust_ver,
+            &horizon,
+            &pkg,
+            &work,
+            &cargo_home,
+            &tc,
+        )
+        .unwrap();
+
+        let sunrise = EngineId::new("sunrise");
+        let sr_exe = pkg_rt.join("bin").join(engine_exe_name(&sunrise, NativeTarget::Client));
+        std::fs::write(&sr_exe, b"sunrise-exe").unwrap();
+        let mut sr_artifact = artifact;
+        sr_artifact.binary = sr_exe;
+        assert!(
+            verify_built_outputs(
+                &sr_artifact,
+                CheckRoute::PrebuiltApi,
+                &[bundle],
+                commit,
+                rust_ver,
+                &sunrise,
+                &pkg,
+                &work,
+                &cargo_home,
+                &tc,
+            )
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

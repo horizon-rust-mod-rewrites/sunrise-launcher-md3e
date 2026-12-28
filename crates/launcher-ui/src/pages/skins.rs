@@ -187,8 +187,9 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                     .variant(ButtonVariant::Tonal)
                                     .disabled(active_profile.is_none())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let path_str = this.skin_path_input.read(cx).value().trim().to_string();
-                                        if path_str.is_empty() {
+                                        let raw = this.skin_path_input.read(cx).value().to_string();
+                                        let cleaned = launcher_core::mc_install::clean_user_path(&raw);
+                                        if cleaned.as_os_str().is_empty() {
                                             this.set_status("Enter a .png skin file path first.", cx);
                                             return;
                                         }
@@ -201,7 +202,7 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                                             match launcher_core::skins::import_skin_png(
                                                 &this.service.data_root(),
                                                 &active_id,
-                                                std::path::Path::new(&path_str),
+                                                &cleaned,
                                                 arm,
                                             ) {
                                                 Ok(saved) => {

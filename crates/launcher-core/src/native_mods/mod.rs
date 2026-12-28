@@ -1,5 +1,6 @@
 //! Clean-room native Rust mod compilation, compatibility checking, toolchain management, and publishing.
 
+pub mod horizon_native;
 pub mod package;
 pub mod publish;
 pub mod sdk;
@@ -22,7 +23,7 @@ use publish::{
 };
 use sdk::{
     CachedSdk, ensure_build_data_dir, ensure_sdk_slices, ensure_surface_file, ensure_tool_binary,
-    fetch_sdk_index, resolve_build_commit,
+    fetch_sdk_index, resolve_build_commit, try_find_tool_binary,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -657,16 +658,7 @@ pub fn check_instance_native_mods(
     std::fs::create_dir_all(&tmp_root)?;
     let stage_dir = tmp_root.join(format!("check-{}", std::process::id()));
     let res = (|| -> Result<NativeCheckReport> {
-        stage_mods_to_dir(
-            data_root,
-            &instance.engine,
-            &enabled,
-            &sdk,
-            &stage_dir,
-            false,
-            console,
-        )?;
-        let tool_bin = ensure_tool_binary(
+        let tool_bin = try_find_tool_binary(
             data_root,
             &instance.engine,
             &sdk,
@@ -676,7 +668,40 @@ pub fn check_instance_native_mods(
             &|_, _| {},
         )?;
         let expected_ids: HashSet<String> = enabled.iter().map(|m| m.manifest.id.clone()).collect();
-        let reply = run_check_with_needs(&tool_bin, &stage_dir, &expected_ids, &sdk, cancel, console)?;
+        let reply = if let Some(tool_bin) = tool_bin {
+            stage_mods_to_dir(
+                data_root,
+                &instance.engine,
+                &enabled,
+                &sdk,
+                &stage_dir,
+                false,
+                console,
+            )?;
+            run_check_with_needs(&tool_bin, &stage_dir, &expected_ids, &sdk, cancel, console)?
+        } else if instance.engine.as_str() == "horizon" {
+            horizon_native::check_horizon_mods(&enabled, &sdk, cancel, console)?
+        } else {
+            stage_mods_to_dir(
+                data_root,
+                &instance.engine,
+                &enabled,
+                &sdk,
+                &stage_dir,
+                false,
+                console,
+            )?;
+            let tool_bin = ensure_tool_binary(
+                data_root,
+                &instance.engine,
+                &sdk,
+                spec.target,
+                base_build.binary_path.as_deref(),
+                cancel,
+                &|_, _| {},
+            )?;
+            run_check_with_needs(&tool_bin, &stage_dir, &expected_ids, &sdk, cancel, console)?
+        };
 
         let mut entries = Vec::new();
         for bundle in &enabled {
@@ -838,11 +863,8 @@ fn build_native_pipeline(
     std::fs::create_dir_all(&attempt_dir)?;
 
     let res = (|| -> Result<(NativeBuildOutcome, PathBuf)> {
-        let stage_dir = attempt_dir.join("mods");
-        stage_mods_to_dir(data_root, engine, &mods, &sdk, &stage_dir, false, console)?;
-
         on_step(NativeBuildStep::DownloadingTool { done: 0, total: 0 });
-        let tool_bin = ensure_tool_binary(
+        let tool_bin = try_find_tool_binary(
             data_root,
             engine,
             &sdk,
@@ -851,11 +873,32 @@ fn build_native_pipeline(
             cancel,
             &|done, total| on_step(NativeBuildStep::DownloadingTool { done, total }),
         )?;
+        let tool_bin = match tool_bin {
+            Some(bin) => Some(bin),
+            None if engine.as_str() == "horizon" => None,
+            None => Some(ensure_tool_binary(
+                data_root,
+                engine,
+                &sdk,
+                spec.target,
+                base_build.binary_path.as_deref(),
+                cancel,
+                &|done, total| on_step(NativeBuildStep::DownloadingTool { done, total }),
+            )?),
+        };
+
+        let stage_dir = attempt_dir.join("mods");
+        if tool_bin.is_some() {
+            stage_mods_to_dir(data_root, engine, &mods, &sdk, &stage_dir, false, console)?;
+        }
 
         on_step(NativeBuildStep::CheckingCompatibility { count: mods.len() });
         let initial_ids: HashSet<String> = mods.iter().map(|m| m.manifest.id.clone()).collect();
-        let initial_check =
-            run_check_with_needs(&tool_bin, &stage_dir, &initial_ids, &sdk, cancel, console)?;
+        let initial_check = if let Some(ref bin) = tool_bin {
+            run_check_with_needs(bin, &stage_dir, &initial_ids, &sdk, cancel, console)?
+        } else {
+            horizon_native::check_horizon_mods(&mods, &sdk, cancel, console)?
+        };
 
         let mut initial_left_out = Vec::new();
         let mut usable_ids = HashSet::new();
@@ -946,17 +989,23 @@ fn build_native_pipeline(
         }
 
         let route = if active_mods.len() == mods.len() {
-            // Re-stage with strict mixins resolution so every active mod has its pin materialized.
-            stage_mods_to_dir(data_root, engine, &active_mods, &sdk, &stage_dir, true, console)?;
+            if tool_bin.is_some() {
+                // Re-stage with strict mixins resolution so every active mod has its pin materialized.
+                stage_mods_to_dir(data_root, engine, &active_mods, &sdk, &stage_dir, true, console)?;
+            }
             initial_check.route.ok_or_else(|| {
                 anyhow::anyhow!("native-check returned no build route for compatible mods")
             })?
-        } else {
+        } else if let Some(ref bin) = tool_bin {
             stage_mods_to_dir(data_root, engine, &active_mods, &sdk, &stage_dir, true, console)?;
             let active_ids: HashSet<String> =
                 active_mods.iter().map(|m| m.manifest.id.clone()).collect();
-            let recheck =
-                run_check_with_needs(&tool_bin, &stage_dir, &active_ids, &sdk, cancel, console)?;
+            let recheck = run_check_with_needs(bin, &stage_dir, &active_ids, &sdk, cancel, console)?;
+            recheck.route.ok_or_else(|| {
+                anyhow::anyhow!("native-check returned no build route after filtering incompatible mods")
+            })?
+        } else {
+            let recheck = horizon_native::check_horizon_mods(&active_mods, &sdk, cancel, console)?;
             recheck.route.ok_or_else(|| {
                 anyhow::anyhow!("native-check returned no build route after filtering incompatible mods")
             })?
@@ -991,32 +1040,34 @@ fn build_native_pipeline(
         std::fs::create_dir_all(&cargo_home)?;
 
         // Generate Cargo.lock inside any staged mod directory that does not ship one yet
-        // (e.g. unpacked source mods), matching the original launcher's `native-lock` phase.
-        for bundle in &active_mods {
-            let staged_mod = stage_dir.join(&bundle.manifest.id);
-            if !staged_mod.join("Cargo.lock").exists() {
-                push_log(
-                    console,
-                    LogLevel::Info,
-                    format!("Generating Cargo.lock for native mod '{}'...", bundle.manifest.id),
-                );
-                run_native_lock(
-                    &tool_bin,
-                    &tc,
-                    &native_root,
-                    &cargo_home,
-                    &tmp_root,
-                    &staged_mod,
-                    false,
-                    cancel,
-                    console,
-                )
-                .with_context(|| {
-                    format!(
-                        "Failed to lock dependencies for native mod '{}'",
-                        bundle.manifest.id
+        // when compiling through a Contract-2 build tool. Direct rustc API builds do not use Cargo.
+        if let Some(ref bin) = tool_bin {
+            for bundle in &active_mods {
+                let staged_mod = stage_dir.join(&bundle.manifest.id);
+                if !staged_mod.join("Cargo.lock").exists() {
+                    push_log(
+                        console,
+                        LogLevel::Info,
+                        format!("Generating Cargo.lock for native mod '{}'...", bundle.manifest.id),
+                    );
+                    run_native_lock(
+                        bin,
+                        &tc,
+                        &native_root,
+                        &cargo_home,
+                        &tmp_root,
+                        &staged_mod,
+                        false,
+                        cancel,
+                        console,
                     )
-                })?;
+                    .with_context(|| {
+                        format!(
+                            "Failed to lock dependencies for native mod '{}'",
+                            bundle.manifest.id
+                        )
+                    })?;
+                }
             }
         }
 
@@ -1024,26 +1075,49 @@ fn build_native_pipeline(
         let mut retried_cold = false;
         let (built, verified) = loop {
             on_step(NativeBuildStep::CompilingMods);
-            let build_res = run_native_build(
-                &tool_bin,
-                &tc,
-                &work_dir,
-                &cargo_home,
-                &tmp_root,
-                &package,
-                &stage_dir,
-                target,
-                options.mixins_from_source,
-                cancel,
-                &|id, done, total| {
-                    on_step(NativeBuildStep::CompilingMod {
-                        id: id.to_string(),
-                        done,
-                        total,
-                    });
-                },
-                console,
-            );
+            let build_res = if let Some(ref bin) = tool_bin {
+                run_native_build(
+                    bin,
+                    &tc,
+                    &work_dir,
+                    &cargo_home,
+                    &tmp_root,
+                    &package,
+                    &stage_dir,
+                    target,
+                    options.mixins_from_source,
+                    cancel,
+                    &|id, done, total| {
+                        on_step(NativeBuildStep::CompilingMod {
+                            id: id.to_string(),
+                            done,
+                            total,
+                        });
+                    },
+                    console,
+                )
+            } else {
+                horizon_native::build_horizon_api_mods(
+                    &tc,
+                    &work_dir,
+                    &cargo_home,
+                    &tmp_root,
+                    &package,
+                    &active_mods,
+                    &commit,
+                    &sdk.index.mixins.rev,
+                    target,
+                    cancel,
+                    &|id, done, total| {
+                        on_step(NativeBuildStep::CompilingMod {
+                            id: id.to_string(),
+                            done,
+                            total,
+                        });
+                    },
+                    console,
+                )
+            };
             cancel.check()?;
             let built = match build_res {
                 Ok(built) => built,
@@ -1146,6 +1220,7 @@ fn build_native_pipeline(
             } else {
                 built.mixins.clone()
             },
+            horizon: (engine.as_str() == "horizon").then(|| commit.clone()),
             libraries: built.records.clone(),
             mods: mod_records,
             left_out: left_out.clone(),
@@ -1429,6 +1504,7 @@ mod tests {
             route: "prebuilt-api".into(),
             target: "client".into(),
             mixins: "e".repeat(40),
+            horizon: None,
             libraries: vec![tool::LibraryRecord {
                 file: "libdemo.so".into(),
                 sha256: verified.libraries[0].sha256.clone(),
@@ -1511,6 +1587,7 @@ mod tests {
                     mixins: None,
                     has_mixins: false,
                     has_modules: false,
+                    has_bridges: false,
                     has_loops: false,
                     has_state: false,
                 },

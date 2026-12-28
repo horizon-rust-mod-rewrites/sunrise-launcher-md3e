@@ -29,13 +29,29 @@ pub struct LaunchOptions {
 impl LaunchOptions {
     /// Applies Linux environment variables (dedicated GPU) and wrapper prefixes (GameMode, MangoHud).
     pub fn resolved_env_and_wrapper(&self) -> (HashMap<String, String>, Option<String>) {
+        let nvidia = cfg!(target_os = "linux")
+            && std::path::Path::new("/proc/driver/nvidia/gpus").is_dir();
+        self.resolved_env_and_wrapper_for_gpu(nvidia)
+    }
+
+    /// Applies Linux environment variables (dedicated GPU) using an explicit NVIDIA driver flag,
+    /// avoiding NVIDIA GLX overrides on AMD/Intel Mesa systems.
+    pub fn resolved_env_and_wrapper_for_gpu(
+        &self,
+        nvidia_driver_present: bool,
+    ) -> (HashMap<String, String>, Option<String>) {
         let mut env = self.env_vars.clone();
         if self.linux_tools.dedicated_gpu {
-            env.entry("DRI_PRIME".into()).or_insert_with(|| "1".into());
-            env.entry("__NV_PRIME_RENDER_OFFLOAD".into())
-                .or_insert_with(|| "1".into());
-            env.entry("__GLX_VENDOR_LIBRARY_NAME".into())
-                .or_insert_with(|| "nvidia".into());
+            if nvidia_driver_present {
+                env.entry("__NV_PRIME_RENDER_OFFLOAD".into())
+                    .or_insert_with(|| "1".into());
+                env.entry("__VK_LAYER_NV_optimus".into())
+                    .or_insert_with(|| "NVIDIA_only".into());
+                env.entry("__GLX_VENDOR_LIBRARY_NAME".into())
+                    .or_insert_with(|| "nvidia".into());
+            } else {
+                env.entry("DRI_PRIME".into()).or_insert_with(|| "1".into());
+            }
         }
 
         let mut parts: Vec<String> = Vec::new();
@@ -98,13 +114,18 @@ impl Instance {
         };
 
         let sunrise_extras = engine.as_str() == "sunrise";
+        let channel = if engine.as_str() == "horizon" {
+            BuildChannel::Nightly
+        } else {
+            BuildChannel::Stable
+        };
 
         Self {
             id,
             name,
             group: group.into(),
             engine,
-            channel: BuildChannel::Stable,
+            channel,
             pinned_version: None,
             icon_color_hex,
             icon_symbol,
@@ -306,7 +327,7 @@ mod tests {
             },
             sunrise_extras: true,
         };
-        let (env, wrapper) = opts.resolved_env_and_wrapper();
+        let (env, wrapper) = opts.resolved_env_and_wrapper_for_gpu(false);
         assert_eq!(env.get("DRI_PRIME").map(String::as_str), Some("1"));
         assert_eq!(wrapper.as_deref(), Some("gamemoderun mangohud nice -n 5"));
     }
@@ -342,5 +363,46 @@ mod tests {
         assert!(!names.iter().any(|n| n.contains("playerdata")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_channel_matches_engine() {
+        let root = std::env::temp_dir().join(format!("sunrise-chan-test-{}", uuid::Uuid::new_v4()));
+        let hz = Instance::new("HZ", "Horizon", EngineId::new("horizon"), &root);
+        let sr = Instance::new("SR", "Sunrise", EngineId::new("sunrise"), &root);
+        assert_eq!(hz.channel, BuildChannel::Nightly);
+        assert_eq!(sr.channel, BuildChannel::Stable);
+    }
+
+    #[test]
+    fn gpu_env_respects_nvidia_driver_presence() {
+        let opts = LaunchOptions {
+            pre_launch_command: None,
+            wrapper_command: None,
+            env_vars: HashMap::new(),
+            linux_tools: LinuxLaunchTools {
+                gamemode: false,
+                mangohud: false,
+                dedicated_gpu: true,
+            },
+            sunrise_extras: false,
+        };
+        let (amd_env, _) = opts.resolved_env_and_wrapper_for_gpu(false);
+        assert_eq!(amd_env.get("DRI_PRIME").map(String::as_str), Some("1"));
+        assert!(!amd_env.contains_key("__NV_PRIME_RENDER_OFFLOAD"));
+        assert!(!amd_env.contains_key("__VK_LAYER_NV_optimus"));
+        assert!(!amd_env.contains_key("__GLX_VENDOR_LIBRARY_NAME"));
+
+        let (nv_env, _) = opts.resolved_env_and_wrapper_for_gpu(true);
+        assert_eq!(nv_env.get("__NV_PRIME_RENDER_OFFLOAD").map(String::as_str), Some("1"));
+        assert_eq!(
+            nv_env.get("__VK_LAYER_NV_optimus").map(String::as_str),
+            Some("NVIDIA_only")
+        );
+        assert_eq!(
+            nv_env.get("__GLX_VENDOR_LIBRARY_NAME").map(String::as_str),
+            Some("nvidia")
+        );
+        assert!(!nv_env.contains_key("DRI_PRIME"));
     }
 }
