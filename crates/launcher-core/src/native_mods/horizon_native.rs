@@ -2911,8 +2911,10 @@ fn ensure_rustc_wrapper_binary(
 }
 
 fn rel_path_unix(from_dir: &Path, to_path: &Path) -> String {
-    let from_parts: Vec<Component<'_>> = from_dir.components().collect();
-    let to_parts: Vec<Component<'_>> = to_path.components().collect();
+    let from_clean = super::tool::strip_verbatim_prefix(from_dir);
+    let to_clean = super::tool::strip_verbatim_prefix(to_path);
+    let from_parts: Vec<Component<'_>> = from_clean.components().collect();
+    let to_parts: Vec<Component<'_>> = to_clean.components().collect();
     let mut common = 0;
     while common < from_parts.len()
         && common < to_parts.len()
@@ -2937,7 +2939,7 @@ fn resolve_registry_patch_paths(val: &mut toml::Value, joined: &Path) {
             if let Some(toml::Value::String(p)) = tbl.get_mut("path") {
                 let candidate = Path::new(p.as_str());
                 if candidate.is_relative() {
-                    let resolved = joined.join(candidate);
+                    let resolved = super::tool::strip_verbatim_prefix(&joined.join(candidate));
                     *p = resolved.to_string_lossy().replace('\\', "/");
                 }
             }
@@ -3293,7 +3295,9 @@ pub fn build_horizon_registry_mods(
     let identity = verify_prebuilt_identity(&package.runtime, commit, toolchain, target)
         .map_err(|e| tool_err(e.to_string(), None))?;
     let joined = join_sdk_package(package, work_dir).map_err(|e| tool_err(e.to_string(), None))?;
-    let canon_joined = joined.canonicalize().unwrap_or_else(|_| joined.clone());
+    let canon_joined = super::tool::strip_verbatim_prefix(
+        &joined.canonicalize().unwrap_or_else(|_| joined.clone()),
+    );
     let template =
         find_entry_template(package, &joined).map_err(|e| tool_err(e.to_string(), None))?;
     let order = topological_order_mods(active_mods).map_err(|e| tool_err(e.to_string(), None))?;
@@ -4360,6 +4364,51 @@ inactive_mod = { version = "0.1", optional = true }
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_registry_patch_paths_rewrites_relative_paths() {
+        let mut val: toml::Value = toml::from_str(
+            r#"
+[crates-io]
+libmimalloc-sys = { path = "patches/libmimalloc-sys" }
+"#,
+        )
+        .unwrap();
+        let joined = Path::new("/work/prebuilt-package");
+        resolve_registry_patch_paths(&mut val, joined);
+        let p = val["crates-io"]["libmimalloc-sys"]["path"].as_str().unwrap();
+        assert_eq!(p, "/work/prebuilt-package/patches/libmimalloc-sys");
+    }
+
+    #[test]
+    fn rel_path_unix_computes_sibling_and_nested_paths() {
+        let from = Path::new("/work/stage/native-api/mod_a");
+        let to = Path::new("/work/stage/native-api/mod_b");
+        assert_eq!(rel_path_unix(from, to), "../mod_b");
+        let to_int = Path::new("/work/stage/internals/mod_a");
+        assert_eq!(rel_path_unix(from, to_int), "../../internals/mod_a");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_paths_stripped_in_registry_patches_and_rel_paths() {
+        let mut val: toml::Value = toml::from_str(
+            r#"
+[crates-io]
+libmimalloc-sys = { path = "patches/libmimalloc-sys" }
+"#,
+        )
+        .unwrap();
+        let verbatim_joined = Path::new(r"\\?\C:\work\prebuilt-package");
+        resolve_registry_patch_paths(&mut val, verbatim_joined);
+        let p = val["crates-io"]["libmimalloc-sys"]["path"].as_str().unwrap();
+        assert_eq!(p, "C:/work/prebuilt-package/patches/libmimalloc-sys");
+        assert!(!p.starts_with("//?/"), "verbatim prefix leaked into TOML path: {p}");
+
+        let from = Path::new(r"\\?\C:\work\stage\native-api\mod_a");
+        let to = Path::new(r"C:\work\stage\native-api\mod_b");
+        assert_eq!(rel_path_unix(from, to), "../mod_b");
     }
 
 }
