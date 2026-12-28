@@ -2,9 +2,10 @@
 
 use crate::engine::EngineId;
 use crate::security::{sha256_file, virustotal_file_url, virustotal_url_report};
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -376,6 +377,647 @@ fn scan_installed_with_hashes(
     mods
 }
 
+fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+pub(crate) fn strip_disabled_suffix(name: &str) -> &str {
+    const SUFFIX: &str = ".disabled";
+    if name.len() >= SUFFIX.len() {
+        let split = name.len() - SUFFIX.len();
+        if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(SUFFIX) {
+            return &name[..split];
+        }
+    }
+    name
+}
+
+fn remove_staged_path(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn replace_path_safely(staged: &Path, dst: &Path) -> Result<()> {
+    match std::fs::rename(staged, dst) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if std::fs::symlink_metadata(dst).is_err() {
+                remove_staged_path(staged);
+                return Err(first_err.into());
+            }
+            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+            let backup = parent.join(format!(".backup-{}.old", uuid::Uuid::new_v4()));
+            if let Err(backup_err) = std::fs::rename(dst, &backup) {
+                remove_staged_path(staged);
+                return Err(backup_err).with_context(|| {
+                    format!(
+                        "Failed to move existing target '{}' aside before replacing",
+                        dst.display()
+                    )
+                });
+            }
+            match std::fs::rename(staged, dst) {
+                Ok(()) => {
+                    remove_staged_path(&backup);
+                    Ok(())
+                }
+                Err(swap_err) => {
+                    let _ = std::fs::rename(&backup, dst);
+                    remove_staged_path(staged);
+                    Err(swap_err).with_context(|| {
+                        format!("Failed to replace '{}' with imported item", dst.display())
+                    })
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn copy_file_safely(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Invalid destination path: {}", dst.display()))?;
+    std::fs::create_dir_all(parent)?;
+    if std::fs::symlink_metadata(dst).is_ok() && paths_refer_to_same_target(src, dst) {
+        return Ok(());
+    }
+    let part = parent.join(format!(".import-{}.part", uuid::Uuid::new_v4()));
+    if let Err(err) = std::fs::copy(src, &part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(err).with_context(|| format!("Failed to copy '{}'", src.display()));
+    }
+    replace_path_safely(&part, dst)
+}
+
+fn copy_dir_filtered_inner(
+    src_root: &Path,
+    src: &Path,
+    dst: &Path,
+    skip_rust_target: bool,
+) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Symlinks are not permitted inside imported folder: {}",
+                p.display()
+            );
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || (skip_rust_target && src == src_root && name == "target") {
+            continue;
+        }
+        let out = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_filtered_inner(src_root, &p, &out, skip_rust_target)?;
+        } else if meta.is_file() {
+            std::fs::copy(&p, &out)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_dir_safely_filtered(
+    src: &Path,
+    dst: &Path,
+    skip_rust_target: bool,
+) -> Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Invalid destination path: {}", dst.display()))?;
+    std::fs::create_dir_all(parent)?;
+    let canonical_src = std::fs::canonicalize(src)
+        .with_context(|| format!("Failed to resolve source folder '{}'", src.display()))?;
+    let canonical_dst_parent = std::fs::canonicalize(parent)
+        .with_context(|| format!("Failed to resolve destination folder '{}'", parent.display()))?;
+    if std::fs::symlink_metadata(dst).is_ok() && paths_refer_to_same_target(src, dst) {
+        return Ok(());
+    }
+    if canonical_dst_parent.starts_with(&canonical_src) {
+        bail!("Cannot import a folder into itself or a subdirectory of itself");
+    }
+    let staging = parent.join(format!(".import-{}", uuid::Uuid::new_v4()));
+    if let Err(err) = copy_dir_filtered_inner(src, src, &staging, skip_rust_target) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    replace_path_safely(&staging, dst)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BatchModImportReport {
+    pub imported: Vec<ModEntry>,
+    pub failed: Vec<(PathBuf, String)>,
+}
+
+impl BatchModImportReport {
+    pub fn summary_message(&self) -> String {
+        let short_name = |p: &Path| {
+            p.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.display().to_string())
+        };
+        match (self.imported.len(), self.failed.len()) {
+            (0, 0) => "No files or folders were provided to import.".into(),
+            (1, 0) => format!(
+                "Imported '{}' ({})!",
+                self.imported[0].name,
+                self.imported[0].kind.label()
+            ),
+            (n, 0) => {
+                let preview: Vec<&str> = self
+                    .imported
+                    .iter()
+                    .take(4)
+                    .map(|m| m.name.as_str())
+                    .collect();
+                let extra = n.saturating_sub(preview.len());
+                if extra > 0 {
+                    format!("Imported {n} items: {}, and {extra} more", preview.join(", "))
+                } else {
+                    format!("Imported {n} items: {}", preview.join(", "))
+                }
+            }
+            (0, 1) => format!("Import failed: {}", self.failed[0].1),
+            (0, k) => {
+                let first_file = short_name(&self.failed[0].0);
+                let first_err = &self.failed[0].1;
+                format!(
+                    "Failed to import {k} items: {first_file}: {first_err} (and {} more)",
+                    k - 1
+                )
+            }
+            (n, k) => {
+                let first_file = short_name(&self.failed[0].0);
+                let first_err = &self.failed[0].1;
+                format!("Imported {n} item(s), {k} failed ({first_file}: {first_err})")
+            }
+        }
+    }
+}
+
+fn preferred_pack_kind(preferred_kind: Option<ModKind>) -> Option<ModKind> {
+    preferred_kind.filter(|k| {
+        matches!(
+            k,
+            ModKind::ResourcePack | ModKind::ShaderPack | ModKind::DataPack
+        )
+    })
+}
+
+fn inspect_mod_manifest_strict(
+    path: &Path,
+) -> Result<Option<crate::native_mods::package::ModPackageMeta>> {
+    use crate::native_mods::package::{HORIZON_MANIFEST, SUNRISE_MANIFEST, parse_manifest_toml};
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+    if path.is_dir() {
+        for fname in [SUNRISE_MANIFEST, HORIZON_MANIFEST] {
+            let candidate = path.join(fname);
+            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "Symlinks are not permitted for manifest '{fname}' in {}",
+                    path.display()
+                );
+            }
+            if meta.is_file() {
+                if meta.len() > MAX_MANIFEST_BYTES {
+                    bail!(
+                        "Manifest '{fname}' in {} exceeds maximum allowed size",
+                        path.display()
+                    );
+                }
+                let text = std::fs::read_to_string(&candidate)
+                    .with_context(|| format!("Failed to read {fname} in {}", path.display()))?;
+                let (pkg_meta, _) = parse_manifest_toml(fname, &text)?;
+                return Ok(Some(pkg_meta));
+            }
+        }
+        return Ok(None);
+    }
+
+    if path.is_file() {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("Failed to open archive '{}'", path.display()))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .with_context(|| format!("Invalid zip archive '{}'", path.display()))?;
+        for fname in [SUNRISE_MANIFEST, HORIZON_MANIFEST] {
+            match archive.by_name(fname) {
+                Ok(entry) => {
+                    if entry.size() > MAX_MANIFEST_BYTES {
+                        bail!(
+                            "Manifest '{fname}' in {} exceeds maximum allowed size",
+                            path.display()
+                        );
+                    }
+                    let mut text = String::new();
+                    let mut limited = entry.take(MAX_MANIFEST_BYTES + 1);
+                    limited.read_to_string(&mut text).with_context(|| {
+                        format!("{fname} in {} is not valid UTF-8", path.display())
+                    })?;
+                    if text.len() as u64 > MAX_MANIFEST_BYTES {
+                        bail!(
+                            "Manifest '{fname}' in {} exceeds maximum allowed size",
+                            path.display()
+                        );
+                    }
+                    let (pkg_meta, _) = parse_manifest_toml(fname, &text)?;
+                    return Ok(Some(pkg_meta));
+                }
+                Err(zip::result::ZipError::FileNotFound) => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Failed to read {fname} in {}", path.display()));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn validate_zip_entry_paths(path: &Path) -> Result<()> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open archive '{}'", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("Invalid zip archive '{}'", path.display()))?;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        crate::native_mods::package::validate_safe_relative_path(entry.name())?;
+    }
+    Ok(())
+}
+
+fn classify_normalized_pack_paths(
+    paths: &[&str],
+    preferred_kind: Option<ModKind>,
+) -> Option<ModKind> {
+    let has_shaders = paths
+        .iter()
+        .any(|p| *p == "shaders" || p.starts_with("shaders/"));
+    let has_pack_mcmeta = paths.contains(&"pack.mcmeta");
+    let has_assets = paths
+        .iter()
+        .any(|p| *p == "assets" || p.starts_with("assets/"));
+    let has_data = paths
+        .iter()
+        .any(|p| *p == "data" || p.starts_with("data/"));
+
+    if has_shaders {
+        return Some(ModKind::ShaderPack);
+    }
+    if has_pack_mcmeta {
+        if has_data && !has_assets {
+            return Some(ModKind::DataPack);
+        }
+        if has_assets && !has_data {
+            return Some(ModKind::ResourcePack);
+        }
+        return Some(preferred_pack_kind(preferred_kind).unwrap_or(ModKind::ResourcePack));
+    }
+    None
+}
+
+fn classify_pack_paths<'a>(
+    entries: impl Iterator<Item = &'a str>,
+    preferred_kind: Option<ModKind>,
+) -> Option<ModKind> {
+    let mut normalized = Vec::new();
+    for raw in entries {
+        let replaced = raw.replace('\\', "/");
+        let mut s = replaced.as_str();
+        while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix('/')) {
+            s = rest;
+        }
+        let s = s.trim_end_matches('/');
+        if s.is_empty() || s == "__MACOSX" || s.starts_with("__MACOSX/") {
+            continue;
+        }
+        normalized.push(s.to_string());
+    }
+
+    let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
+    if let Some(kind) = classify_normalized_pack_paths(&refs, preferred_kind) {
+        return Some(kind);
+    }
+
+    // Re-evaluate one level down when all entries live inside a single top-level wrapper folder.
+    let mut wrapper: Option<&str> = None;
+    for path in &refs {
+        let top = path.split_once('/').map(|(t, _)| t).unwrap_or(path);
+        match wrapper {
+            None => wrapper = Some(top),
+            Some(prev) if prev == top => {}
+            Some(_) => return None,
+        }
+    }
+    let wrapper = wrapper?;
+    let unwrapped: Vec<&str> = refs
+        .iter()
+        .filter_map(|p| p.strip_prefix(wrapper)?.strip_prefix('/'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if unwrapped.is_empty() {
+        return None;
+    }
+    classify_normalized_pack_paths(&unwrapped, preferred_kind)
+}
+
+fn normalized_file_target_name(clean_name: &str, expected_ext: &str, fallback_stem: &str) -> String {
+    let ext_lower = expected_ext.to_ascii_lowercase();
+    let stem = clean_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(clean_name);
+    let candidate = crate::net::sanitize_path_segment(&format!("{stem}.{ext_lower}"));
+    let suffix = format!(".{ext_lower}");
+    if candidate.ends_with(&suffix) && candidate.len() > suffix.len() {
+        candidate
+    } else {
+        format!(
+            "{}.{ext_lower}",
+            crate::net::sanitize_path_segment(fallback_stem)
+        )
+    }
+}
+
+fn build_content_mod_entry(
+    meta: crate::native_mods::package::ModPackageMeta,
+    engine: &EngineId,
+    dest_path: PathBuf,
+    sha256: Option<String>,
+) -> ModEntry {
+    let author = if meta.authors.is_empty() {
+        "Local".into()
+    } else {
+        meta.authors.join(", ")
+    };
+    let summary = if meta.description.trim().is_empty() {
+        "Imported local content mod".into()
+    } else {
+        meta.description
+    };
+    ModEntry {
+        id: meta.id,
+        name: meta.name,
+        summary,
+        version: meta.version,
+        author,
+        kind: ModKind::ContentMod,
+        source: "Local Import".into(),
+        compatible_engines: vec![engine.clone()],
+        enabled: true,
+        installed_path: Some(dest_path),
+        download_url: None,
+        icon_url: None,
+        sha256,
+        sha512: None,
+        update_available: None,
+        native_pin: None,
+        uses_mixins: false,
+        compatible_builds: Vec::new(),
+    }
+}
+
+fn build_pack_mod_entry(
+    display_name: &str,
+    kind: ModKind,
+    engine: &EngineId,
+    dest_path: PathBuf,
+    sha256: Option<String>,
+) -> ModEntry {
+    let id = display_name.to_lowercase().replace(' ', "-");
+    ModEntry {
+        id,
+        name: display_name.to_string(),
+        summary: format!("Imported local {}", kind.label().to_ascii_lowercase()),
+        version: "local".into(),
+        author: "Local".into(),
+        kind,
+        source: "Local Import".into(),
+        compatible_engines: vec![engine.clone()],
+        enabled: true,
+        installed_path: Some(dest_path),
+        download_url: None,
+        icon_url: None,
+        sha256,
+        sha512: None,
+        update_available: None,
+        native_pin: None,
+        uses_mixins: false,
+        compatible_builds: Vec::new(),
+    }
+}
+
+/// Validates, auto-classifies, and imports a local mod or pack file/folder into the given instance.
+pub fn import_local_mod(
+    source_path: &Path,
+    instance_game_dir: &Path,
+    engine: &EngineId,
+    preferred_kind: Option<ModKind>,
+) -> Result<ModEntry> {
+    if !source_path.exists() {
+        bail!("Path does not exist: {}", source_path.display());
+    }
+
+    if source_path.is_dir() {
+        let dir_name = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Invalid folder path: {}", source_path.display()))?;
+
+        if let Some(meta) = inspect_mod_manifest_strict(source_path)? {
+            if meta.is_native {
+                return crate::net::import_local_native_mod(source_path, instance_game_dir, engine);
+            }
+            let dest_dir = instance_game_dir.join(ModKind::ContentMod.folder_name(engine));
+            let dst = dest_dir.join(crate::net::sanitize_path_segment(&meta.id));
+            copy_dir_safely_filtered(source_path, &dst, true)?;
+            set_mod_enabled_in_list(instance_game_dir, engine, &meta.id, true)?;
+            return Ok(build_content_mod_entry(meta, engine, dst, None));
+        }
+
+        let has_shaders = source_path.join("shaders").is_dir();
+        let has_pack_mcmeta = source_path.join("pack.mcmeta").is_file();
+        let has_assets = source_path.join("assets").is_dir();
+        let has_data = source_path.join("data").is_dir();
+
+        let kind = if has_shaders {
+            ModKind::ShaderPack
+        } else if has_pack_mcmeta {
+            if has_data && !has_assets {
+                ModKind::DataPack
+            } else if has_assets && !has_data {
+                ModKind::ResourcePack
+            } else {
+                preferred_pack_kind(preferred_kind).unwrap_or(ModKind::ResourcePack)
+            }
+        } else {
+            bail!(
+                "Folder '{}' is not a recognized mod or pack (expected sunrise-mod.toml, horizon-mod.toml, shaders/, or pack.mcmeta)",
+                dir_name
+            );
+        };
+
+        let clean_dir = strip_disabled_suffix(dir_name);
+        let dest_dir = instance_game_dir.join(kind.folder_name(engine));
+        let dst = dest_dir.join(crate::net::sanitize_path_segment(clean_dir));
+        copy_dir_safely_filtered(source_path, &dst, false)?;
+        return Ok(build_pack_mod_entry(clean_dir, kind, engine, dst, None));
+    }
+
+    let file_name = source_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("Invalid file path: {}", source_path.display()))?;
+    let clean_name = strip_disabled_suffix(file_name);
+    let ext = clean_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "jar" {
+        bail!(
+            "Java .jar mod '{}' is not supported by Sunrise/Horizon Rust (expected .smod, .hmod, .hshader, pack .zip, or unpacked mod/pack folder)",
+            file_name
+        );
+    }
+
+    if ext == "hshader" {
+        let dest_dir = instance_game_dir.join(ModKind::ShaderPack.folder_name(engine));
+        let target_name = normalized_file_target_name(clean_name, "hshader", "shader");
+        let dst = dest_dir.join(&target_name);
+        copy_file_safely(source_path, &dst)?;
+        let sha256 = sha256_file(&dst)?;
+        let display_name = target_name
+            .strip_suffix(".hshader")
+            .unwrap_or(&target_name);
+        return Ok(build_pack_mod_entry(
+            display_name,
+            ModKind::ShaderPack,
+            engine,
+            dst,
+            Some(sha256),
+        ));
+    }
+
+    if ext == "smod" || ext == "hmod" {
+        let Some(meta) = inspect_mod_manifest_strict(source_path)? else {
+            bail!("'{}' is missing sunrise-mod.toml or horizon-mod.toml", file_name);
+        };
+        if meta.is_native {
+            return crate::net::import_local_native_mod(source_path, instance_game_dir, engine);
+        }
+        validate_zip_entry_paths(source_path)?;
+        let dest_dir = instance_game_dir.join(ModKind::ContentMod.folder_name(engine));
+        let target_name = normalized_file_target_name(clean_name, &ext, &meta.id);
+        let dst = dest_dir.join(target_name);
+        copy_file_safely(source_path, &dst)?;
+        set_mod_enabled_in_list(instance_game_dir, engine, &meta.id, true)?;
+        let sha256 = sha256_file(&dst)?;
+        return Ok(build_content_mod_entry(meta, engine, dst, Some(sha256)));
+    }
+
+    if ext == "zip" {
+        if let Some(meta) = inspect_mod_manifest_strict(source_path)? {
+            if meta.is_native {
+                return crate::net::import_local_native_mod(source_path, instance_game_dir, engine);
+            }
+            validate_zip_entry_paths(source_path)?;
+            let default_ext = if engine.as_str() == "horizon" {
+                "hmod"
+            } else {
+                "smod"
+            };
+            let dest_dir = instance_game_dir.join(ModKind::ContentMod.folder_name(engine));
+            let dst = dest_dir.join(format!(
+                "{}.{default_ext}",
+                crate::net::sanitize_path_segment(&meta.id)
+            ));
+            copy_file_safely(source_path, &dst)?;
+            set_mod_enabled_in_list(instance_game_dir, engine, &meta.id, true)?;
+            let sha256 = sha256_file(&dst)?;
+            return Ok(build_content_mod_entry(meta, engine, dst, Some(sha256)));
+        }
+
+        let file = std::fs::File::open(source_path)
+            .with_context(|| format!("Failed to open archive '{}'", source_path.display()))?;
+        let archive = zip::ZipArchive::new(file)
+            .with_context(|| format!("Invalid zip archive '{}'", source_path.display()))?;
+        let detected = classify_pack_paths(archive.file_names(), preferred_kind);
+        drop(archive);
+
+        let kind = detected
+            .or_else(|| preferred_pack_kind(preferred_kind))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Could not identify '{}' as a mod or pack (no sunrise-mod.toml, horizon-mod.toml, shaders/, or pack.mcmeta found). Switch to the Resource Packs, Shader Packs, or Data Packs tab to import generic .zip packs.",
+                    file_name
+                )
+            })?;
+
+        let dest_dir = instance_game_dir.join(kind.folder_name(engine));
+        let target_name = normalized_file_target_name(clean_name, "zip", "pack");
+        let dst = dest_dir.join(&target_name);
+        copy_file_safely(source_path, &dst)?;
+        let sha256 = sha256_file(&dst)?;
+        let display_name = target_name.strip_suffix(".zip").unwrap_or(&target_name);
+        return Ok(build_pack_mod_entry(
+            display_name,
+            kind,
+            engine,
+            dst,
+            Some(sha256),
+        ));
+    }
+
+    bail!(
+        "Unsupported file '{}' (supported: .smod, .hmod, .hshader, pack .zip, or unpacked mod/pack folders)",
+        file_name
+    );
+}
+
+/// Imports a batch of local mod/pack paths, deduplicating exact duplicates and collecting
+/// per-item failures without aborting the rest of the batch.
+pub fn import_local_mods(
+    sources: &[PathBuf],
+    instance_game_dir: &Path,
+    engine: &EngineId,
+    preferred_kind: Option<ModKind>,
+) -> BatchModImportReport {
+    let mut report = BatchModImportReport::default();
+    let mut seen = HashSet::new();
+    for src in sources {
+        if !seen.insert(src.clone()) {
+            continue;
+        }
+        match import_local_mod(src, instance_game_dir, engine, preferred_kind) {
+            Ok(entry) => report.imported.push(entry),
+            Err(err) => report.failed.push((src.clone(), err.to_string())),
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +1146,397 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "sunrise-glow");
         assert_eq!(items[0].name, "sunrise-glow");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_zip_entries(path: &Path, entries: &[(&str, &[u8])]) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let f = std::fs::File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(bytes).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn import_local_mod_classifies_native_content_shaders_and_packs() {
+        let root = std::env::temp_dir().join(format!("sunrise-local-import-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let sunrise_game = root.join("sunrise-inst");
+        let horizon_game = root.join("horizon-inst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&sunrise_game).unwrap();
+        std::fs::create_dir_all(&horizon_game).unwrap();
+
+        let commit = "a".repeat(40);
+        let native_smod = src.join("FastOre.SMOD");
+        write_zip_entries(
+            &native_smod,
+            &[
+                (
+                    "sunrise-mod.toml",
+                    format!(
+                        "id = 'fast_ore'\nname = 'Fast Ore'\nversion = '1.0.0'\n[native]\nsunrise = '{commit}'\n"
+                    )
+                    .as_bytes(),
+                ),
+                ("Cargo.toml", b"[package]\nname = 'fast_ore'\nversion = '1.0.0'\n"),
+            ],
+        );
+        let imported = import_local_mod(&native_smod, &sunrise_game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported.kind, ModKind::NativeMod);
+        assert!(
+            imported
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("sunrise-native-mods/FastOre.smod")
+        );
+        assert!(
+            std::fs::read_to_string(sunrise_game.join("sunrise-mods.txt"))
+                .unwrap()
+                .contains("mod.fast_ore:true")
+        );
+
+        let native_hmod = src.join("Skins3D.HMOD.DISABLED");
+        write_zip_entries(
+            &native_hmod,
+            &[
+                (
+                    "horizon-mod.toml",
+                    format!(
+                        "id = 'skins_3d'\nname = '3D Skins'\nversion = '2.0.0'\n[native]\nhorizon = '{commit}'\n"
+                    )
+                    .as_bytes(),
+                ),
+                ("Cargo.toml", b"[package]\nname = 'skins_3d'\nversion = '2.0.0'\n"),
+            ],
+        );
+        let imported_h = import_local_mod(&native_hmod, &horizon_game, &EngineId::new("horizon"), None).unwrap();
+        assert_eq!(imported_h.kind, ModKind::NativeMod);
+        assert!(
+            imported_h
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("horizon-native-mods/Skins3D.hmod")
+        );
+        assert!(
+            std::fs::read_to_string(horizon_game.join("horizon-mods.txt"))
+                .unwrap()
+                .contains("mod.skins_3d:true")
+        );
+
+        let content_smod = src.join("copper_tools.smod");
+        write_zip_entries(
+            &content_smod,
+            &[(
+                "sunrise-mod.toml",
+                b"id = 'copper_tools'\nname = 'Copper Tools'\nversion = '0.2.0'\n",
+            )],
+        );
+        let imported_c = import_local_mod(&content_smod, &sunrise_game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported_c.kind, ModKind::ContentMod);
+        assert!(
+            imported_c
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("sunrise-mods/copper_tools.smod")
+        );
+        assert!(
+            std::fs::read_to_string(sunrise_game.join("sunrise-mods.txt"))
+                .unwrap()
+                .contains("mod.copper_tools:true")
+        );
+
+        let content_dir = src.join("unpacked_content");
+        std::fs::create_dir_all(content_dir.join("target/debug")).unwrap();
+        std::fs::write(
+            content_dir.join("horizon-mod.toml"),
+            b"id = 'unpacked_c'\nname = 'Unpacked Content'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(content_dir.join("target/debug/skip.me"), b"skip").unwrap();
+        let imported_cd = import_local_mod(&content_dir, &horizon_game, &EngineId::new("horizon"), None).unwrap();
+        assert_eq!(imported_cd.kind, ModKind::ContentMod);
+        let cd_dst = imported_cd.installed_path.unwrap();
+        assert!(cd_dst.ends_with("horizon-mods/unpacked_c"));
+        assert!(cd_dst.join("horizon-mod.toml").is_file());
+        assert!(!cd_dst.join("target").exists());
+
+        let hshader = src.join("glow.HSHADER");
+        std::fs::write(&hshader, b"shader-bytes").unwrap();
+        let imported_hs = import_local_mod(&hshader, &horizon_game, &EngineId::new("horizon"), None).unwrap();
+        assert_eq!(imported_hs.kind, ModKind::ShaderPack);
+        assert!(
+            imported_hs
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("shaderpacks/glow.hshader")
+        );
+
+        let root_shader_zip = src.join("root-shader.zip");
+        write_zip_entries(&root_shader_zip, &[("shaders/gbuffers_terrain.vsh", b"void main(){}")]);
+        let imported_rs = import_local_mod(&root_shader_zip, &sunrise_game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported_rs.kind, ModKind::ShaderPack);
+        assert!(
+            imported_rs
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("shaderpacks/root-shader.zip")
+        );
+
+        let wrapped_shader_zip = src.join("wrapped-shader.zip");
+        write_zip_entries(
+            &wrapped_shader_zip,
+            &[
+                ("MyShader/", b""),
+                ("MyShader/shaders/final.fsh", b"void main(){}"),
+            ],
+        );
+        let imported_ws =
+            import_local_mod(&wrapped_shader_zip, &sunrise_game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported_ws.kind, ModKind::ShaderPack);
+
+        let rp_zip = src.join("clean-textures.zip");
+        write_zip_entries(
+            &rp_zip,
+            &[
+                ("pack.mcmeta", b"{\"pack\":{\"pack_format\":15}}"),
+                ("assets/minecraft/textures/block/stone.png", b"png"),
+            ],
+        );
+        let imported_rp = import_local_mod(&rp_zip, &sunrise_game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported_rp.kind, ModKind::ResourcePack);
+        assert!(
+            imported_rp
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("resourcepacks/clean-textures.zip")
+        );
+
+        let rp_dir = src.join("unpacked-rp");
+        std::fs::create_dir_all(rp_dir.join("assets/minecraft")).unwrap();
+        std::fs::write(rp_dir.join("pack.mcmeta"), b"{}").unwrap();
+        let imported_rpd = import_local_mod(&rp_dir, &sunrise_game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported_rpd.kind, ModKind::ResourcePack);
+        assert!(
+            imported_rpd
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("resourcepacks/unpacked-rp")
+        );
+
+        let dp_zip = src.join("loot-tweaks.zip");
+        write_zip_entries(
+            &dp_zip,
+            &[
+                ("pack.mcmeta", b"{\"pack\":{\"pack_format\":15}}"),
+                ("data/custom/loot_tables/chest.json", b"{}"),
+            ],
+        );
+        let imported_dp = import_local_mod(&dp_zip, &sunrise_game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported_dp.kind, ModKind::DataPack);
+        assert!(
+            imported_dp
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("datapacks/loot-tweaks.zip")
+        );
+
+        let dp_dir = src.join("unpacked-dp");
+        std::fs::create_dir_all(dp_dir.join("data/custom")).unwrap();
+        std::fs::write(dp_dir.join("pack.mcmeta"), b"{}").unwrap();
+        let imported_dpd = import_local_mod(&dp_dir, &sunrise_game, &EngineId::new("sunrise"), None).unwrap();
+        assert_eq!(imported_dpd.kind, ModKind::DataPack);
+        assert!(
+            imported_dpd
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("datapacks/unpacked-dp")
+        );
+
+        let generic_zip = src.join("generic-pack.zip");
+        write_zip_entries(&generic_zip, &[("README.txt", b"hello")]);
+        assert!(import_local_mod(&generic_zip, &sunrise_game, &EngineId::new("sunrise"), None).is_err());
+        let imported_gen = import_local_mod(
+            &generic_zip,
+            &sunrise_game,
+            &EngineId::new("sunrise"),
+            Some(ModKind::DataPack),
+        )
+        .unwrap();
+        assert_eq!(imported_gen.kind, ModKind::DataPack);
+        assert!(
+            imported_gen
+                .installed_path
+                .as_ref()
+                .unwrap()
+                .ends_with("datapacks/generic-pack.zip")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_local_mod_rejects_invalid_and_unsafe_inputs() {
+        let root = std::env::temp_dir().join(format!("sunrise-local-reject-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let game = root.join("inst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let sunrise = EngineId::new("sunrise");
+
+        let jar = src.join("fabric-mod.jar");
+        std::fs::write(&jar, b"PK").unwrap();
+        let jar_err = import_local_mod(&jar, &game, &sunrise, None).unwrap_err().to_string();
+        assert!(jar_err.contains(".jar"), "unexpected err: {jar_err}");
+
+        let txt = src.join("notes.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        assert!(import_local_mod(&txt, &game, &sunrise, None).is_err());
+
+        let bad_zip = src.join("broken.zip");
+        std::fs::write(&bad_zip, b"not a zip").unwrap();
+        assert!(import_local_mod(&bad_zip, &game, &sunrise, Some(ModKind::ResourcePack)).is_err());
+
+        let bad_smod = src.join("broken.smod");
+        std::fs::write(&bad_smod, b"not a zip").unwrap();
+        assert!(import_local_mod(&bad_smod, &game, &sunrise, None).is_err());
+
+        let bad_toml = src.join("bad_toml.smod");
+        write_zip_entries(&bad_toml, &[("sunrise-mod.toml", b"id = [unclosed")]);
+        let toml_err = import_local_mod(&bad_toml, &game, &sunrise, None)
+            .unwrap_err()
+            .to_string();
+        assert!(toml_err.contains("Invalid TOML"), "unexpected err: {toml_err}");
+
+        let evil_content = src.join("evil_content.smod");
+        write_zip_entries(
+            &evil_content,
+            &[
+                ("sunrise-mod.toml", b"id = 'evil'\nname = 'Evil'\nversion = '1.0.0'\n"),
+                ("../escape.txt", b"boom"),
+            ],
+        );
+        assert!(import_local_mod(&evil_content, &game, &sunrise, None).is_err());
+
+        let random_dir = src.join("random_folder");
+        std::fs::create_dir_all(&random_dir).unwrap();
+        std::fs::write(random_dir.join("hello.txt"), b"hi").unwrap();
+        assert!(import_local_mod(&random_dir, &game, &sunrise, None).is_err());
+
+        // Importing a parent directory containing the destination must fail safely.
+        let parent_dir = root.join("parent");
+        let nested_game = parent_dir.join("instance");
+        std::fs::create_dir_all(&nested_game).unwrap();
+        std::fs::write(
+            parent_dir.join("sunrise-mod.toml"),
+            b"id = 'nested'\nname = 'Nested'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        let nested_err = import_local_mod(&parent_dir, &nested_game, &sunrise, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            nested_err.contains("subdirectory of itself"),
+            "unexpected err: {nested_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            let sym_dir = src.join("symlink_rp");
+            std::fs::create_dir_all(sym_dir.join("assets")).unwrap();
+            std::fs::write(sym_dir.join("pack.mcmeta"), b"{}").unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", sym_dir.join("assets/link")).unwrap();
+            let sym_err = import_local_mod(&sym_dir, &game, &sunrise, None)
+                .unwrap_err()
+                .to_string();
+            assert!(sym_err.contains("Symlinks"), "unexpected err: {sym_err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_local_mod_reimport_in_place_preserves_file_and_folder() {
+        let root = std::env::temp_dir().join(format!("sunrise-local-same-{}", uuid::Uuid::new_v4()));
+        let sunrise = EngineId::new("sunrise");
+
+        let shader_file = root.join("shaderpacks/demo.zip");
+        write_zip_entries(&shader_file, &[("shaders/main.fsh", b"shader-content")]);
+        let before = std::fs::read(&shader_file).unwrap();
+        let imported = import_local_mod(&shader_file, &root, &sunrise, None).unwrap();
+        assert_eq!(imported.installed_path.unwrap(), shader_file);
+        assert_eq!(std::fs::read(&shader_file).unwrap(), before);
+
+        let mod_dir = root.join("sunrise-mods/self_mod");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(
+            mod_dir.join("sunrise-mod.toml"),
+            b"id = 'self_mod'\nname = 'Self Mod'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        std::fs::write(mod_dir.join("data.txt"), b"keep-me").unwrap();
+        let imported_dir = import_local_mod(&mod_dir, &root, &sunrise, None).unwrap();
+        assert_eq!(imported_dir.installed_path.unwrap(), mod_dir);
+        assert_eq!(
+            std::fs::read_to_string(mod_dir.join("data.txt")).unwrap(),
+            "keep-me"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_local_mods_deduplicates_and_reports_mixed_batch() {
+        let root = std::env::temp_dir().join(format!("sunrise-batch-import-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let game = root.join("inst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let sunrise = EngineId::new("sunrise");
+
+        let valid_mod = src.join("ok.smod");
+        write_zip_entries(
+            &valid_mod,
+            &[(
+                "sunrise-mod.toml",
+                b"id = 'ok_mod'\nname = 'OK Mod'\nversion = '1.0.0'\n",
+            )],
+        );
+        let bad_jar = src.join("bad.jar");
+        std::fs::write(&bad_jar, b"PK").unwrap();
+
+        let report = import_local_mods(
+            &[valid_mod.clone(), valid_mod, bad_jar],
+            &game,
+            &sunrise,
+            None,
+        );
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.failed.len(), 1);
+        let summary = report.summary_message();
+        assert!(summary.contains("Imported 1 item(s), 1 failed"), "unexpected: {summary}");
+        assert!(summary.contains("bad.jar"), "unexpected: {summary}");
+
+        assert_eq!(
+            BatchModImportReport::default().summary_message(),
+            "No files or folders were provided to import."
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
