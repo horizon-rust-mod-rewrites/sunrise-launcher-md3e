@@ -1011,7 +1011,7 @@ pub fn ensure_tool_binary(
     let tool_asset_name = format!("tool-{host_triple}.tar.xz");
     if engine.as_str() == "horizon" {
         bail!(
-            "Horizon SDK release sdk-{} does not publish a prebuilt '{tool_asset_name}' archive yet, and HORIZON_NATIVE_TOOL is not set. Set HORIZON_NATIVE_TOOL to a Contract-2 build tool for mixins/internals/registry mods.",
+            "Horizon SDK release sdk-{} does not publish a prebuilt '{tool_asset_name}' archive, and HORIZON_NATIVE_TOOL is not set. Sunrise includes a built-in Horizon compiler for API, mixin/internals, and registry mods; set HORIZON_NATIVE_TOOL only if you want to override it with a custom Contract-2 build tool.",
             sdk.index.build.commit,
         )
     } else {

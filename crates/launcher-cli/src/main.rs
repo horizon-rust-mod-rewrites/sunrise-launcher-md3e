@@ -282,6 +282,9 @@ fn build_service() -> Result<LauncherService> {
 }
 
 fn main() -> Result<()> {
+    if let Some(code) = launcher_core::native_mods::horizon_native::maybe_run_rustc_wrapper() {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     let mut service = build_service()?;
 
