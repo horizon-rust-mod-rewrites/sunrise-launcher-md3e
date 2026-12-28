@@ -8,7 +8,7 @@ use launcher_core::mods::{
     ModEntry, ModKind, toggle_installed_mod, toggle_installed_mod_for_instance,
 };
 use launcher_core::native_mods::{ModCheckVerdict, NativeModStatus};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub const MODS_PAGE_SIZE: usize = 12;

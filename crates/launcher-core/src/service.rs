@@ -628,28 +628,7 @@ impl LauncherService {
         } else {
             BuildChannel::Stable
         };
-        let mut build = self
-            .builds
-            .builds
-            .iter()
-            .filter(|b| {
-                b.engine == srv.engine
-                    && b.channel == preferred_channel
-                    && b.installed
-                    && b.binary_path.as_ref().is_some_and(|p| p.is_file())
-            })
-            .max_by_key(|b| b.published_at)
-            .or_else(|| {
-                self.builds
-                    .builds
-                    .iter()
-                    .filter(|b| {
-                        b.engine == srv.engine
-                            && b.installed
-                            && b.binary_path.as_ref().is_some_and(|p| p.is_file())
-                    })
-                    .max_by_key(|b| b.published_at)
-            })
+        let mut build = select_installed_server_build(&self.builds.builds, &srv.engine, preferred_channel)
             .cloned()
             .ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1054,9 +1033,14 @@ impl LauncherService {
 
     /// Registers a prepared and copied duplicate instance and persists stores.
     pub fn commit_duplicated_instance(&mut self, src_name: &str, dup: Instance) -> Result<Instance> {
+        let prev_selected = self.instances.selected_instance_id.clone();
         self.instances.selected_instance_id = Some(dup.id.clone());
         self.instances.instances.push(dup.clone());
-        self.save_all()?;
+        if let Err(err) = self.save_all() {
+            self.instances.instances.pop();
+            self.instances.selected_instance_id = prev_selected;
+            return Err(err);
+        }
         self.log(
             LogLevel::Info,
             "instances",
@@ -1182,6 +1166,27 @@ impl LauncherService {
     pub fn data_root(&self) -> PathBuf {
         self.location.root_dir.clone()
     }
+}
+
+fn select_installed_server_build<'a>(
+    builds: &'a [GameBuild],
+    engine: &EngineId,
+    preferred_channel: BuildChannel,
+) -> Option<&'a GameBuild> {
+    let best_in = |channel: Option<BuildChannel>| {
+        builds
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                &b.engine == engine
+                    && channel.is_none_or(|ch| b.channel == ch)
+                    && b.installed
+                    && b.binary_path.as_ref().is_some_and(|p| p.is_file())
+            })
+            .max_by_key(|(idx, b)| (b.published_at, std::cmp::Reverse(*idx)))
+            .map(|(_, b)| b)
+    };
+    best_in(Some(preferred_channel)).or_else(|| best_in(None))
 }
 
 fn copy_instance_dir_filtered(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
@@ -1760,6 +1765,72 @@ mod tests {
             .create_server("Bad", EngineId::new("bogus"))
             .unwrap_err();
         assert!(err.to_string().contains("Unknown engine"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn select_installed_server_build_prefers_newest_date_then_first_entry() {
+        let root = std::env::temp_dir().join(format!("sunrise-srv-sel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bin_a = root.join("a");
+        let bin_b = root.join("b");
+        std::fs::write(&bin_a, b"a").unwrap();
+        std::fs::write(&bin_b, b"b").unwrap();
+
+        let mk = |ver: &str, bin: PathBuf, ts: Option<chrono::DateTime<chrono::Utc>>| GameBuild {
+            id: format!("horizon:{ver}"),
+            engine: EngineId::new("horizon"),
+            version: ver.into(),
+            channel: BuildChannel::Nightly,
+            installed: true,
+            prepared: false,
+            extras_enabled: false,
+            binary_path: Some(bin),
+            resources_dir: None,
+            download_url: None,
+            sha256: None,
+            commit: None,
+            published_at: ts,
+        };
+
+        // When published_at is None (as in Horizon dist releases.json), first catalog entry wins.
+        let untimestamped = vec![
+            mk("newest", bin_a.clone(), None),
+            mk("older", bin_b.clone(), None),
+        ];
+        assert_eq!(
+            select_installed_server_build(
+                &untimestamped,
+                &EngineId::new("horizon"),
+                BuildChannel::Nightly
+            )
+            .unwrap()
+            .version,
+            "newest"
+        );
+
+        // When published_at is present, greatest timestamp wins regardless of catalog order.
+        let old_ts = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let new_ts = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let timestamped = vec![
+            mk("older", bin_b, Some(old_ts)),
+            mk("newer", bin_a, Some(new_ts)),
+        ];
+        assert_eq!(
+            select_installed_server_build(
+                &timestamped,
+                &EngineId::new("horizon"),
+                BuildChannel::Nightly
+            )
+            .unwrap()
+            .version,
+            "newer"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

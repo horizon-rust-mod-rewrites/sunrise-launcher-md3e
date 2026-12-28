@@ -239,7 +239,13 @@ pub fn render(app: &LauncherApp, cx: &mut Context<LauncherApp>) -> impl IntoElem
                             .child(
                                 MaterialButton::new("relocate-data-btn")
                                     .variant(ButtonVariant::Outlined)
-                                    .disabled(app.service.has_running_processes())
+                                    .disabled(
+                                        app.service.has_running_processes()
+                                            || app.is_duplicating_instance
+                                            || app.is_downloading
+                                            || app.is_building_native
+                                            || app.is_preparing,
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let raw = this.relocate_input.read(cx).value().to_string();
                                         let cleaned = launcher_core::mc_install::clean_user_path(&raw);

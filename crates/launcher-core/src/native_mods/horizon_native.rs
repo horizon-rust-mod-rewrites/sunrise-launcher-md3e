@@ -211,9 +211,14 @@ fn has_sdk_feature_override(cargo: &toml::Table) -> bool {
     false
 }
 
+fn is_ident_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
 /// Advances `i` past a Rust comment, string literal, raw string literal, or char literal if
-/// one starts at `bytes[i]`. Returns `true` if a token was consumed.
-fn skip_rust_non_code(bytes: &[u8], i: &mut usize) -> bool {
+/// one starts at `source.as_bytes()[i]`. Returns `true` if a token was consumed.
+fn skip_rust_non_code(source: &str, i: &mut usize) -> bool {
+    let bytes = source.as_bytes();
     let n = bytes.len();
     if *i >= n {
         return false;
@@ -255,7 +260,7 @@ fn skip_rust_non_code(bytes: &[u8], i: &mut usize) -> bool {
         None
     };
     if let Some(r_pos) = raw_r_pos {
-        let prev_is_ident = *i > 0 && (bytes[*i - 1].is_ascii_alphanumeric() || bytes[*i - 1] == b'_');
+        let prev_is_ident = *i > 0 && is_ident_tail_byte(bytes[*i - 1]);
         if !prev_is_ident {
             let mut j = r_pos + 1;
             let mut hashes = 0usize;
@@ -287,7 +292,7 @@ fn skip_rust_non_code(bytes: &[u8], i: &mut usize) -> bool {
     let str_quote_pos = if b == b'"' {
         Some(*i)
     } else if matches!(b, b'b' | b'c') && next == Some(b'"') {
-        let prev_is_ident = *i > 0 && (bytes[*i - 1].is_ascii_alphanumeric() || bytes[*i - 1] == b'_');
+        let prev_is_ident = *i > 0 && is_ident_tail_byte(bytes[*i - 1]);
         if prev_is_ident { None } else { Some(*i + 1) }
     } else {
         None
@@ -312,7 +317,7 @@ fn skip_rust_non_code(bytes: &[u8], i: &mut usize) -> bool {
     let char_quote_pos = if b == b'\'' {
         Some(*i)
     } else if b == b'b' && next == Some(b'\'') {
-        let prev_is_ident = *i > 0 && (bytes[*i - 1].is_ascii_alphanumeric() || bytes[*i - 1] == b'_');
+        let prev_is_ident = *i > 0 && is_ident_tail_byte(bytes[*i - 1]);
         if prev_is_ident { None } else { Some(*i + 1) }
     } else {
         None
@@ -329,14 +334,54 @@ fn skip_rust_non_code(bytes: &[u8], i: &mut usize) -> bool {
                 return true;
             }
         } else if q_pos + 2 < n && bytes[q_pos + 1] != b'\'' && bytes[q_pos + 1] != b'\n' {
-            // Single UTF-8 scalar followed immediately by closing quote
-            let tail = &bytes[q_pos + 1..];
-            if let Ok(s) = std::str::from_utf8(tail)
-                && let Some(ch) = s.chars().next()
+            // Single UTF-8 scalar followed immediately by closing quote (O(1) decode on valid &str)
+            if let Some(tail) = source.get(q_pos + 1..)
+                && let Some(ch) = tail.chars().next()
             {
                 let close_pos = q_pos + 1 + ch.len_utf8();
                 if close_pos < n && bytes[close_pos] == b'\'' {
                     *i = close_pos + 1;
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a whitespace-stripped inner attribute body actually passes `unsafe_code`
+/// (or `*::unsafe_code`) inside a `forbid(...)` list, avoiding false positives such as
+/// `cfg_attr(..., allow(unsafe_code), forbid(missing_docs))` or `forbid(my_unsafe_code)`.
+fn attribute_forbids_unsafe(compact: &str) -> bool {
+    let bytes = compact.as_bytes();
+    let needle = "forbid(";
+    let mut search_from = 0usize;
+    while let Some(rel) = compact[search_from..].find(needle) {
+        let start = search_from + rel;
+        let preceded_by_ident = start > 0 && is_ident_tail_byte(bytes[start - 1]);
+        let args_start = start + needle.len();
+        search_from = args_start;
+        if preceded_by_ident {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut end = None;
+        for (off, ch) in compact[args_start..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(args_start + off);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(args_end) = end {
+            for item in compact[args_start..args_end].split(',') {
+                if item == "unsafe_code" || item.ends_with("::unsafe_code") {
                     return true;
                 }
             }
@@ -352,7 +397,7 @@ pub fn source_forbids_unsafe(source: &str) -> bool {
     let n = bytes.len();
     let mut i = 0usize;
     while i < n {
-        if skip_rust_non_code(bytes, &mut i) {
+        if skip_rust_non_code(source, &mut i) {
             continue;
         }
         if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'!') {
@@ -362,7 +407,7 @@ pub fn source_forbids_unsafe(source: &str) -> bool {
                 if bytes[i].is_ascii_whitespace() {
                     i += 1;
                 } else if (bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')))
-                    && skip_rust_non_code(bytes, &mut i)
+                    && skip_rust_non_code(source, &mut i)
                 {
                     continue;
                 } else {
@@ -374,7 +419,7 @@ pub fn source_forbids_unsafe(source: &str) -> bool {
                 let mut depth = 1usize;
                 let mut compact = String::new();
                 while i < n && depth > 0 {
-                    if skip_rust_non_code(bytes, &mut i) {
+                    if skip_rust_non_code(source, &mut i) {
                         continue;
                     }
                     let ch_byte = bytes[i];
@@ -397,10 +442,7 @@ pub fn source_forbids_unsafe(source: &str) -> bool {
                         i += 1;
                     }
                 }
-                if depth == 0
-                    && compact.contains("forbid(")
-                    && compact.contains("unsafe_code")
-                {
+                if depth == 0 && attribute_forbids_unsafe(&compact) {
                     return true;
                 }
                 continue;
@@ -1038,6 +1080,19 @@ fn tool_err(message: impl Into<String>, mod_id: Option<&str>) -> NativeToolError
     }
 }
 
+fn resolve_mod_dep_aliases(mod_deps: &[ModDepUse], dep_id: &str) -> BTreeSet<String> {
+    let dep_norm = dep_id.replace('-', "_");
+    let mut aliases: BTreeSet<String> = mod_deps
+        .iter()
+        .filter(|md| md.package == dep_id || md.package.replace('-', "_") == dep_norm)
+        .map(|md| md.alias.clone())
+        .collect();
+    if aliases.is_empty() {
+        aliases.insert(dep_norm);
+    }
+    aliases
+}
+
 /// Compiles API-only Horizon native mods directly with the managed pinned `rustc` against the
 /// unpacked SDK `runtime/` and `api/` slices.
 #[allow(clippy::too_many_arguments)]
@@ -1227,21 +1282,7 @@ pub fn build_horizon_api_mods(
 
         for dep in &project.bundle.manifest.dependencies {
             if let Some(dep_path) = compiled_dylibs.get(dep.id.as_str()) {
-                let dep_norm = dep.id.replace('-', "_");
-                let mut aliases: BTreeSet<String> = project
-                    .mod_deps
-                    .iter()
-                    .filter(|md| {
-                        md.package == dep.id
-                            || md.package.replace('-', "_") == dep_norm
-                            || md.alias == dep_norm
-                    })
-                    .map(|md| md.alias.clone())
-                    .collect();
-                if aliases.is_empty() {
-                    aliases.insert(dep_norm);
-                }
-                for alias in aliases {
+                for alias in resolve_mod_dep_aliases(&project.mod_deps, &dep.id) {
                     cmd.arg("--extern")
                         .arg(format!("{alias}={}", dep_path.display()));
                 }
@@ -1617,6 +1658,53 @@ mod tests {
         assert!(normalize_and_validate_lib_rel("/etc/passwd", &bundle).is_err());
         assert!(normalize_and_validate_lib_rel("../outside.rs", &bundle).is_err());
         assert!(normalize_and_validate_lib_rel("src/missing.rs", &bundle).is_err());
+    }
+
+    #[test]
+    fn source_forbids_unsafe_parses_forbid_arguments_and_handles_lifetimes() {
+        assert!(!source_forbids_unsafe(
+            "#![cfg_attr(not(test), allow(unsafe_code), forbid(missing_docs))]\npub fn ok() {}"
+        ));
+        assert!(!source_forbids_unsafe(
+            "#![forbid(my_unsafe_code_lint)]\npub fn ok() {}"
+        ));
+        assert!(source_forbids_unsafe(
+            "#![forbid(unsafe_code)]\npub fn no() {}"
+        ));
+        assert!(source_forbids_unsafe(
+            "#![cfg_attr(not(test), forbid(clippy::all, unsafe_code))]\npub fn no() {}"
+        ));
+        assert!(source_forbids_unsafe(
+            "#![forbid(rust::unsafe_code)]\npub fn no() {}"
+        ));
+        let many_lifetimes = "fn f<'a, 'b>(x: &'a str, y: &'b str) {}\n".repeat(4_000);
+        assert!(!source_forbids_unsafe(&many_lifetimes));
+    }
+
+    #[test]
+    fn resolve_mod_dep_aliases_avoids_alias_collisions() {
+        let deps = vec![
+            ModDepUse {
+                alias: "bar_alias".into(),
+                package: "bar-mod".into(),
+            },
+            ModDepUse {
+                alias: "bar_mod".into(),
+                package: "other-mod".into(),
+            },
+        ];
+        assert_eq!(
+            resolve_mod_dep_aliases(&deps, "bar-mod"),
+            BTreeSet::from(["bar_alias".to_string()])
+        );
+        assert_eq!(
+            resolve_mod_dep_aliases(&deps, "other-mod"),
+            BTreeSet::from(["bar_mod".to_string()])
+        );
+        assert_eq!(
+            resolve_mod_dep_aliases(&deps, "unaliased-mod"),
+            BTreeSet::from(["unaliased_mod".to_string()])
+        );
     }
 
 }

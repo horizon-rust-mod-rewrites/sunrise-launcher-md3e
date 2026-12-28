@@ -564,7 +564,7 @@ pub fn fetch_sdk_index(data_root: &Path, engine: &EngineId, commit: &str) -> Res
                 .and_then(|raw| serde_json::from_slice::<SdkBase>(&raw).ok())
                 .filter(|b| match b {
                     SdkBase::Https(url) => verify_safe_url(url).is_ok(),
-                    SdkBase::Dir(_) => true,
+                    SdkBase::Dir(_) => false,
                 })
         };
         return Ok(CachedSdk {
@@ -593,7 +593,10 @@ pub fn fetch_sdk_index(data_root: &Path, engine: &EngineId, commit: &str) -> Res
         }
         let index = parse_and_validate_sdk_index(&bytes, Some(commit))?;
         write_atomic(&kept_path, &bytes)?;
-        if let Ok(base_bytes) = serde_json::to_vec(&base) {
+        if !has_env_override
+            && matches!(&base, SdkBase::Https(_))
+            && let Ok(base_bytes) = serde_json::to_vec(&base)
+        {
             let _ = write_atomic(&base_cache_path, &base_bytes);
         }
 
@@ -1378,6 +1381,18 @@ mod tests {
 
         let cached = fetch_sdk_index(&root, &engine, &commit).unwrap();
         assert_eq!(cached.base, mirror);
+
+        let local_dir = SdkBase::Dir(root.join("untrusted-local-sdk"));
+        std::fs::write(
+            cache_dir.join(SDK_BASE_CACHE_NAME),
+            serde_json::to_vec(&local_dir).unwrap(),
+        )
+        .unwrap();
+        let cached_after_dir = fetch_sdk_index(&root, &engine, &commit).unwrap();
+        assert_eq!(
+            cached_after_dir.base,
+            SdkBase::Https(HORIZON_SDK_RELEASES.trim_end_matches('/').to_string())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
