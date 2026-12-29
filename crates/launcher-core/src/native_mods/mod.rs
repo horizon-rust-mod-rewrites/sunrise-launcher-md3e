@@ -1124,7 +1124,11 @@ fn build_native_pipeline(
             let built = match build_res {
                 Ok(built) => built,
                 Err(err) => {
-                    if err.blame.is_none() && was_warm && !retried_cold {
+                    if err.blame.is_none()
+                        && !is_deterministic_compile_error(&err.message)
+                        && was_warm
+                        && !retried_cold
+                    {
                         push_log(
                             console,
                             LogLevel::Warn,
@@ -1411,6 +1415,30 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Returns `true` when `message` contains a deterministic `rustc` compilation error
+/// (such as `error[E0308]` or `error: could not compile`) that wiping a warm work
+/// directory and rebuilding cold from scratch cannot fix.
+fn is_deterministic_compile_error(message: &str) -> bool {
+    if message.contains("error: could not compile `") {
+        return true;
+    }
+    let bytes = message.as_bytes();
+    let needle = b"error[E";
+    let mut i = 0;
+    while i + needle.len() + 5 <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let digits = &bytes[i + needle.len()..i + needle.len() + 4];
+            if digits.iter().all(|b| b.is_ascii_digit())
+                && bytes[i + needle.len() + 4] == b']'
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1920,5 +1948,21 @@ exit 2
         assert!(!warm_sentinel.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deterministic_compile_error_skips_cold_retry() {
+        assert!(is_deterministic_compile_error(
+            "error[E0308]: mismatched types\n --> fnr\\patch-applied\\horizon_patched\\src\\lib.rs:1598:46"
+        ));
+        assert!(is_deterministic_compile_error(
+            "error: could not compile `horizon_patched` (lib) due to 1 previous error"
+        ));
+        assert!(!is_deterministic_compile_error(
+            "warm cache corrupted: missing artifact"
+        ));
+        assert!(!is_deterministic_compile_error(
+            "Failed to launch cargo: permission denied"
+        ));
     }
 }
