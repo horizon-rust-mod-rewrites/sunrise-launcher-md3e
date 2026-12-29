@@ -1390,6 +1390,251 @@ fn tool_err(message: impl Into<String>, mod_id: Option<&str>) -> NativeToolError
     }
 }
 
+/// Attempts to attribute a `rustc` / `cargo` compilation failure in the Horizon Engine or
+/// Registry route back to the owning native mod, including diagnostics inside synthesized
+/// `patch-applied/horizon_patched*` crates where `horizon-mixins apply` inlined mod code.
+fn attribute_horizon_compile_blame(
+    stderr_msg: &str,
+    workspace_root: &Path,
+    projects: &[ParsedProject<'_>],
+    patch_dir: Option<&Path>,
+) -> Option<String> {
+    if projects.is_empty() {
+        return None;
+    }
+
+    // 1. Direct mod crate / local subcrate diagnostic path (`--> native-api/<mod_id>/...`).
+    let locations = extract_rustc_diagnostic_locations(stderr_msg);
+    for (raw_path, _) in &locations {
+        let norm = raw_path.replace('\\', "/");
+        if let Some(after) = norm
+            .strip_prefix("native-api/")
+            .or_else(|| norm.split_once("/native-api/").map(|(_, rest)| rest))
+            && let Some(seg) = after.split('/').next()
+            && let Some(proj) = projects.iter().find(|p| p.bundle.manifest.id == seg)
+        {
+            return Some(proj.bundle.manifest.id.clone());
+        }
+    }
+
+    // 2. Direct `error: could not compile `<pkg>`` matching a mod package/crate/subcrate.
+    for compiled_name in extract_failed_crate_names(stderr_msg) {
+        let norm = compiled_name.replace('-', "_");
+        if let Some(proj) = projects.iter().find(|p| {
+            p.package_name == compiled_name
+                || p.crate_name == compiled_name
+                || p.crate_name == norm
+                || p.bundle.manifest.id == compiled_name
+                || p.local_subcrates.iter().any(|s| s == compiled_name || s.replace('-', "_") == norm)
+        }) {
+            return Some(proj.bundle.manifest.id.clone());
+        }
+    }
+
+    // 3. Synthesized patch crate diagnostic (`patch-applied/<patch_crate>/...` or `horizon_patched*`).
+    let mut is_patch_error = extract_failed_crate_names(stderr_msg)
+        .iter()
+        .any(|c| c.starts_with(horizon_patch::PATCH_CRATE_BASE));
+    let mut matched_mods: BTreeSet<String> = BTreeSet::new();
+
+    for (raw_path, line_opt) in &locations {
+        let norm = raw_path.replace('\\', "/");
+        let looks_patched = norm.contains("patch-applied/")
+            || norm.contains(horizon_patch::PATCH_CRATE_BASE);
+        if !looks_patched {
+            continue;
+        }
+        is_patch_error = true;
+
+        let resolved = resolve_diagnostic_path(raw_path, workspace_root, patch_dir);
+        if let (Some(file_path), Some(line_no)) = (resolved, *line_opt)
+            && let Ok(src) = std::fs::read_to_string(&file_path)
+            && let Some(blamed) = attribute_patched_source_line(&src, line_no, projects)
+        {
+            matched_mods.insert(blamed);
+        }
+    }
+
+    if matched_mods.len() == 1 {
+        return matched_mods.into_iter().next();
+    }
+
+    // 4. Fallback when a patch crate failed and exactly one active mod injects game patches.
+    if is_patch_error {
+        let patch_mods: Vec<&ParsedProject<'_>> = projects
+            .iter()
+            .filter(|p| {
+                let n = &p.bundle.manifest.native;
+                !n.mixin_rows.is_empty()
+                    || !n.module_rows.is_empty()
+                    || !n.bridge_rows.is_empty()
+                    || !n.loop_rows.is_empty()
+            })
+            .collect();
+        if patch_mods.len() == 1 {
+            return Some(patch_mods[0].bundle.manifest.id.clone());
+        }
+    }
+
+    None
+}
+
+fn extract_rustc_diagnostic_locations(stderr_msg: &str) -> Vec<(String, Option<usize>)> {
+    let mut out = Vec::new();
+    for line in stderr_msg.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("-->") else {
+            continue;
+        };
+        let loc = rest.trim();
+        if loc.is_empty() {
+            continue;
+        }
+        // Parse trailing `:line:col` safely even on Windows drive paths (`C:\...`).
+        let mut parts = loc.rsplitn(3, ':');
+        let col = parts.next().and_then(|s| s.parse::<usize>().ok());
+        let line_no = parts.next().and_then(|s| s.parse::<usize>().ok());
+        let file_part = parts.next();
+        if let (Some(_), Some(ln), Some(fp)) = (col, line_no, file_part) {
+            out.push((fp.to_string(), Some(ln)));
+        } else {
+            out.push((loc.to_string(), None));
+        }
+    }
+    out
+}
+
+fn extract_failed_crate_names(stderr_msg: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let needle = "error: could not compile `";
+    for line in stderr_msg.lines() {
+        if let Some((_, after)) = line.split_once(needle)
+            && let Some((name, _)) = after.split_once('`')
+            && !name.is_empty()
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn resolve_diagnostic_path(
+    raw_path: &str,
+    workspace_root: &Path,
+    patch_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let direct = PathBuf::from(raw_path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let norm = raw_path.replace('\\', "/");
+    let joined_ws = workspace_root.join(&norm);
+    if joined_ws.is_file() {
+        return Some(joined_ws);
+    }
+    if let Some(pdir) = patch_dir {
+        if let Some((_, tail)) = norm.split_once("patch-applied/") {
+            let candidate = pdir.join(tail);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let candidate = pdir.join(&norm);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn attribute_patched_source_line(
+    src: &str,
+    line_no: usize,
+    projects: &[ParsedProject<'_>],
+) -> Option<String> {
+    let lines: Vec<&str> = src.lines().collect();
+    if line_no == 0 || lines.is_empty() {
+        return None;
+    }
+    let idx = (line_no - 1).min(lines.len() - 1);
+
+    // Walk backward to locate the enclosing `fn <name>` declaration.
+    let mut fn_start = idx.saturating_sub(120);
+    let mut enclosing_fn_name: Option<String> = None;
+    for i in (0..=idx).rev() {
+        if let Some(name) = parse_fn_decl_name(lines[i]) {
+            fn_start = i;
+            enclosing_fn_name = Some(name);
+            break;
+        }
+    }
+    let fn_end = (idx + 80).min(lines.len());
+    let window = lines[fn_start..fn_end].join("\n");
+
+    // First preference: unique mod crate reference inside the enclosing function body
+    // (e.g. `mod_betterf3_port::...`).
+    let mut by_crate_ref: Vec<&str> = Vec::new();
+    for proj in projects {
+        let needle = format!("{}::", proj.crate_name);
+        if window.contains(&needle) {
+            by_crate_ref.push(proj.bundle.manifest.id.as_str());
+        }
+    }
+    if by_crate_ref.len() == 1 {
+        return Some(by_crate_ref[0].to_string());
+    }
+
+    // Second preference: unique mod declaring a mixin/bridge/loop targeting this function.
+    if let Some(fn_name) = enclosing_fn_name {
+        let suffix = format!("::{fn_name}");
+        let mut by_target: Vec<&str> = Vec::new();
+        for proj in projects {
+            let native = &proj.bundle.manifest.native;
+            let hits = native
+                .mixin_rows
+                .iter()
+                .any(|m| m.target == fn_name || m.target.ends_with(&suffix))
+                || native
+                    .bridge_rows
+                    .iter()
+                    .any(|b| b.target == fn_name || b.target.ends_with(&suffix))
+                || native
+                    .loop_rows
+                    .iter()
+                    .any(|l| l.loop_name == fn_name);
+            if hits {
+                by_target.push(proj.bundle.manifest.id.as_str());
+            }
+        }
+        if by_target.len() == 1 {
+            return Some(by_target[0].to_string());
+        }
+    }
+
+    None
+}
+
+fn parse_fn_decl_name(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    // Skip comments and attributes.
+    if trimmed.starts_with("//") || trimmed.starts_with('#') {
+        return None;
+    }
+    let after_fn = trimmed
+        .strip_prefix("fn ")
+        .or_else(|| trimmed.split_once(" fn ").map(|(_, r)| r))?;
+    let name: String = after_fn
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+
 fn resolve_mod_dep_aliases(mod_deps: &[ModDepUse], dep_id: &str) -> BTreeSet<String> {
     let dep_norm = dep_id.replace('-', "_");
     let mut aliases: BTreeSet<String> = mod_deps
@@ -2366,13 +2611,28 @@ pub fn build_horizon_engine_mods(
             args.push(format!("@{}", externs_file.display()));
             args.push(src.to_string_lossy().to_string());
             cmd.args(&args);
-            run_command_streaming(
+            if let Err(mut err) = run_command_streaming(
                 cmd,
                 &format!("rustc patch crate '{crate_name}'"),
                 None,
                 cancel,
                 console,
-            )?;
+            ) {
+                if err.blame.is_none()
+                    && let Some(blamed) = attribute_horizon_compile_blame(
+                        &err.message,
+                        &patch.dir,
+                        &projects,
+                        Some(&patch.dir),
+                    )
+                {
+                    err.blame = Some(BuildBlame {
+                        mod_id: blamed,
+                        kind: BlameKind::Compile,
+                    });
+                }
+                return Err(err);
+            }
             patch_rlibs.push((crate_name.clone(), rlib_path));
         }
 
@@ -3606,7 +3866,24 @@ pub fn build_horizon_registry_mods(
         .arg(stage.join("Cargo.toml"))
         .arg("--target-dir")
         .arg(&target_dir);
-    run_command_streaming(cmd, "cargo build (horizon registry)", None, cancel, console)?;
+    if let Err(mut err) =
+        run_command_streaming(cmd, "cargo build (horizon registry)", None, cancel, console)
+    {
+        if err.blame.is_none()
+            && let Some(blamed) = attribute_horizon_compile_blame(
+                &err.message,
+                &stage,
+                &projects,
+                patch_opt.as_ref().map(|p| p.dir.as_path()),
+            )
+        {
+            err.blame = Some(BuildBlame {
+                mod_id: blamed,
+                kind: BlameKind::Compile,
+            });
+        }
+        return Err(err);
+    }
 
     let release_dir = target_dir.join(&toolchain.target).join("release");
     let mut records = Vec::new();
@@ -4411,4 +4688,89 @@ libmimalloc-sys = { path = "patches/libmimalloc-sys" }
         assert_eq!(rel_path_unix(from, to), "../mod_b");
     }
 
+
+    #[test]
+    fn attribute_horizon_compile_blame_identifies_patched_mixin_mod() {
+        use crate::native_mods::package::MixinSpec;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sunrise-blame-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let patch_applied = tmp
+            .join("fnr")
+            .join("patch-applied")
+            .join("horizon_patched")
+            .join("src");
+        std::fs::create_dir_all(&patch_applied).unwrap();
+        let patched_rs = patch_applied.join("lib.rs");
+        std::fs::write(
+            &patched_rs,
+            "pub fn other_fn() {}\n\npub fn debug_entry_lines(&self, framebuffer: [i32; 2]) {\n    use mod_betterf3_port::data::GameData;\n    let _g = GameData {\n        gpu_utilization: game.gpu_utilization,\n    };\n}\n",
+        )
+        .unwrap();
+
+        let mut chat = mk_bundle(
+            "chatanimation",
+            "0ee5716",
+            "[package]\nname = \"mod-chatanimation\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"mod_chatanimation\"\n",
+            "pub fn init() {}",
+            &[],
+            vec![],
+            true,
+        );
+        chat.manifest.native.mixin_rows.push(MixinSpec {
+            id: "chat_render".into(),
+            target: "horizon_client::chat::render_chat".into(),
+            kind: "HEAD".into(),
+            helper: String::new(),
+            fingerprint: None,
+            options: toml::Table::new(),
+        });
+
+        let mut bf3 = mk_bundle(
+            "betterf3_port",
+            "0342a42",
+            "[package]\nname = \"mod-betterf3-port\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"mod_betterf3_port\"\n",
+            "pub fn init() {}",
+            &[],
+            vec![],
+            true,
+        );
+        bf3.manifest.native.mixin_rows.push(MixinSpec {
+            id: "debug_lines".into(),
+            target: "horizon_client::game::debug_lines::Game<'_>::debug_entry_lines".into(),
+            kind: "HEAD".into(),
+            helper: String::new(),
+            fingerprint: None,
+            options: toml::Table::new(),
+        });
+
+        let all_ids = HashSet::from(["chatanimation".into(), "betterf3_port".into()]);
+        let projects = vec![
+            parse_project(&chat, &all_ids).unwrap(),
+            parse_project(&bf3, &all_ids).unwrap(),
+        ];
+
+        // Windows-style relative path in cargo stderr pointing inside horizon_patched/src/lib.rs.
+        let stderr = "error[E0308]: mismatched types\n    --> fnr\\patch-applied\\horizon_patched\\src\\lib.rs:6:26\n     |\n6    |         gpu_utilization: game.gpu_utilization,\n     |                          ^^^^^^^^^^^^^^^^^^^^ expected `f64`, found `GpuUtilization`\nerror: could not compile `horizon_patched` (lib) due to 1 previous error";
+
+        let blamed = attribute_horizon_compile_blame(
+            stderr,
+            &tmp,
+            &projects,
+            Some(&tmp.join("fnr").join("patch-applied")),
+        );
+        assert_eq!(blamed.as_deref(), Some("betterf3_port"));
+
+        // Direct mod crate compile failure in Registry workspace.
+        let direct_stderr = "error[E0425]: cannot find value `x`\n --> native-api/chatanimation/src/lib.rs:12:5\nerror: could not compile `mod-chatanimation` (lib)";
+        let direct_blamed = attribute_horizon_compile_blame(direct_stderr, &tmp, &projects, None);
+        assert_eq!(direct_blamed.as_deref(), Some("chatanimation"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
